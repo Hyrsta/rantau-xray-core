@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -34,6 +36,71 @@ type DoHNameServer struct {
 	httpClient      *http.Client
 	dohURL          string
 	clientIP        net.IP
+
+	connsMu sync.Mutex
+	conns   map[*dohConn]struct{} // open connections to the server, for networkChanged
+}
+
+// dohConn is a connection to the server, known to its name server until it closes.
+type dohConn struct {
+	net.Conn
+	s        *DoHNameServer
+	lastRead atomic.Int64 // wall clock, Unix nanoseconds: opened or last read from
+}
+
+func (c *dohConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.lastRead.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// dohSleptAfter is how long a connection may go without a read by the wall clock before it counts as gone. Awake,
+// HTTP/2 pings a connection after 45 s without a frame (ReadIdleTimeout) and closes it when no answer comes in 15
+// s, so a read always comes sooner. Those timers run on Go's monotonic clock, which stops while the device sleeps
+// (Android, macOS): after a long sleep a connection looked fresh although the path under it may be gone, and
+// lookups through it waited out their timeout.
+const dohSleptAfter = 75 * time.Second
+
+// closeSlept closes the connections that went without a read for dohSleptAfter (the device slept); the lookup
+// about to be sent connects again.
+func (s *DoHNameServer) closeSlept() {
+	now := time.Now().UnixNano()
+	s.connsMu.Lock()
+	var slept []*dohConn
+	for c := range s.conns {
+		if now-c.lastRead.Load() >= int64(dohSleptAfter) {
+			slept = append(slept, c)
+		}
+	}
+	s.connsMu.Unlock()
+	for _, c := range slept {
+		_ = c.Close()
+	}
+}
+
+func (c *dohConn) Close() error {
+	c.s.connsMu.Lock()
+	delete(c.s.conns, c)
+	c.s.connsMu.Unlock()
+	return c.Conn.Close()
+}
+
+// networkChanged closes every connection to the server, a lookup's included (DNS.NetworkChanged): one waiting on
+// the old network's path would get no answer, and HTTP/2 would keep using the connection after that lookup's
+// timeout until its pings failed about a minute later. The next lookup connects again.
+func (s *DoHNameServer) networkChanged() {
+	s.connsMu.Lock()
+	conns := make([]*dohConn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.connsMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	s.httpClient.CloseIdleConnections()
 }
 
 // NewDoHNameServer creates DOH/DOHL client object for remote/local resolving.
@@ -104,7 +171,15 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 						return nil, err
 					}
 				}
-				return conn, nil
+				tracked := &dohConn{Conn: conn, s: s}
+				tracked.lastRead.Store(time.Now().UnixNano())
+				s.connsMu.Lock()
+				if s.conns == nil {
+					s.conns = map[*dohConn]struct{}{}
+				}
+				s.conns[tracked] = struct{}{}
+				s.connsMu.Unlock()
+				return tracked, nil
 			},
 		},
 	}
@@ -169,6 +244,8 @@ func (s *DoHNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 		}
 		return
 	}
+
+	s.closeSlept()
 
 	var deadline time.Time
 	if d, ok := ctx.Deadline(); ok {

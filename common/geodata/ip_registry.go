@@ -26,6 +26,9 @@ func (r *IPRegistry) BuildIPMatcher(rules []*IPRule) (IPMatcher, error) {
 		return nil, err
 	}
 
+	if FixedLists() {
+		return NewDynamicIPMatcher(nil, m), nil // never reloaded: the rules are not kept
+	}
 	d := NewDynamicIPMatcher(rules, m)
 	r.matchers.Store(uuid.New(), d)
 	return d, nil

@@ -74,6 +74,44 @@ type preconnectPool struct {
 	lastDemand  time.Time
 	closed      bool
 	wg          sync.WaitGroup
+	// path counts DropPreconnects: a spare whose dial began before the last drop went through the old network.
+	path uint64
+}
+
+// pools are the open reserves, for DropPreconnects.
+var pools struct {
+	sync.Mutex
+	open map[*preconnectPool]struct{}
+}
+
+// DropPreconnects closes every ready spare and the ones still being dialed: the device's network changed (the
+// Rantau engine calls it when the app says so), and a spare made through the old network may wait on a path that
+// is gone, where nothing closes it (no FIN, no reset), so the 2 ms check passes it and the request that takes it
+// waits until it gives up. The next request dials through the new network and refills the reserve as before.
+// Earlier dial failures stop holding refills back: they were the old network's.
+func DropPreconnects() {
+	pools.Lock()
+	open := make([]*preconnectPool, 0, len(pools.open))
+	for p := range pools.open {
+		open = append(open, p)
+	}
+	pools.Unlock()
+	for _, p := range open {
+		p.drop()
+	}
+}
+
+func (p *preconnectPool) drop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.path++
+	for _, spare := range p.ready {
+		spare.timer.Stop()
+		discardPreconnect(spare.conn)
+	}
+	p.ready = nil
+	p.failures = 0
+	p.nextTry = time.Time{}
 }
 
 func newPreconnectPool(limit int, dial func(context.Context) (stat.Connection, error)) *preconnectPool {
@@ -81,7 +119,14 @@ func newPreconnectPool(limit int, dial func(context.Context) (stat.Connection, e
 		limit = preconnectMax
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &preconnectPool{ctx: ctx, cancel: cancel, dial: dial, limit: limit, policy: preconnectBuildPolicy, dialTimeout: preconnectDialTimeout}
+	p := &preconnectPool{ctx: ctx, cancel: cancel, dial: dial, limit: limit, policy: preconnectBuildPolicy, dialTimeout: preconnectDialTimeout}
+	pools.Lock()
+	if pools.open == nil {
+		pools.open = map[*preconnectPool]struct{}{}
+	}
+	pools.open[p] = struct{}{}
+	pools.Unlock()
+	return p
 }
 
 // lifetime spreads spares over [ttlMin, ttlMax] so their closes do not tick at a fixed interval.
@@ -131,7 +176,7 @@ func (p *preconnectPool) pop(demand bool) (spare *preconnectSpare, ok bool) {
 		s := p.ready[0]
 		p.ready = p.ready[1:]
 		s.timer.Stop()
-		if now.Before(s.expires) {
+		if spareFresh(now, s.expires) {
 			spare = s
 			break
 		}
@@ -156,8 +201,16 @@ func (p *preconnectPool) refillLocked(now time.Time) {
 	for len(p.ready)+p.inFlight < p.limit {
 		p.inFlight++
 		p.wg.Add(1)
-		go p.fill(life)
+		go p.fill(life, p.path)
 	}
+}
+
+// spareFresh tells a spare inside its lifetime by both of Go's clocks. The monotonic one, which timers and time
+// comparisons use, stops while the device sleeps (Android, macOS), so after a sleep a spare made just before it
+// looked seconds old, although the server closed it long ago (it waits 60 s for a first request) and that close may
+// never have reached the device. The wall clock goes on through a sleep.
+func spareFresh(now, expires time.Time) bool {
+	return now.Before(expires) && now.Round(0).Before(expires.Round(0))
 }
 
 // preconnectAlive reports whether an unused spare is still open. It reads through
@@ -178,7 +231,8 @@ func preconnectAlive(conn stat.Connection, wait time.Duration) bool {
 	return conn.SetReadDeadline(time.Time{}) == nil
 }
 
-func (p *preconnectPool) fill(life time.Duration) {
+// fill dials one spare; path is the pool's network when the dial was started (refillLocked, under mu).
+func (p *preconnectPool) fill(life time.Duration, path uint64) {
 	defer p.wg.Done()
 	ctx, cancel := context.WithTimeout(p.ctx, p.dialTimeout)
 	preconnectDials.Add(1)
@@ -187,11 +241,11 @@ func (p *preconnectPool) fill(life time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.inFlight--
-	if err != nil || p.closed {
+	if err != nil || p.closed || p.path != path {
 		if conn != nil {
 			discardPreconnect(conn)
 		}
-		if err != nil && !p.closed {
+		if err != nil && !p.closed && p.path == path {
 			if p.failures < 5 {
 				p.failures++
 			}
@@ -239,6 +293,9 @@ func discardPreconnect(conn stat.Connection) {
 }
 
 func (p *preconnectPool) Close() {
+	pools.Lock()
+	delete(pools.open, p)
+	pools.Unlock()
 	p.mu.Lock()
 	p.closed = true
 	p.cancel()

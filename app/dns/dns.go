@@ -105,7 +105,7 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 				for _, rule := range localTLDsAndDotlessDomainsRules {
 					matcherInfos = append(matcherInfos, &DomainMatcherInfo{
 						clientIdx:  uint16(clientIdx),
-						domainRule: rule.String(),
+						domainRule: ruleText(rule),
 					})
 				}
 			}
@@ -114,7 +114,7 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 			for _, rule := range ns.Domain {
 				matcherInfos = append(matcherInfos, &DomainMatcherInfo{
 					clientIdx:  uint16(clientIdx),
-					domainRule: rule.String(),
+					domainRule: ruleText(rule),
 				})
 			}
 		}
@@ -218,6 +218,21 @@ func (s *DNS) Close() error {
 		common.Close(client.server)
 	}
 	return nil
+}
+
+// networkChanger is a name server that keeps a connection open between lookups.
+type networkChanger interface{ networkChanged() }
+
+// NetworkChanged makes the name servers open new connections for their next lookups (Rantau: the engine calls it
+// when the device's network changed). A connection made through the old network may wait on a path that is gone,
+// where nothing closes it: lookups of new names then waited out each resolver's timeout until the link idled out
+// about a minute later. Cached answers are kept.
+func (s *DNS) NetworkChanged() {
+	for _, client := range s.clients {
+		if server, ok := client.server.(networkChanger); ok {
+			server.networkChanged()
+		}
+	}
 }
 
 // IsOwnLink implements proxy.dns.ownLinkVerifier
@@ -372,6 +387,15 @@ func (s *DNS) sortClients(domain string) []*Client {
 	}
 
 	return clients
+}
+
+// ruleText is a rule as the debug log names it. With fixed lists (geodata.SetFixedLists) it is empty: the text of
+// each of thousands of rules took a protobuf text encoding at every start, and was kept, for a debug line only.
+func ruleText(rule *geodata.DomainRule) string {
+	if geodata.FixedLists() {
+		return ""
+	}
+	return rule.String()
 }
 
 func logDecision(ctx context.Context, domain string, domainRules []string, clientNames []string) {

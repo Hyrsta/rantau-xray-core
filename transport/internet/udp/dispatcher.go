@@ -5,6 +5,7 @@ import (
 	goerrors "errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -25,7 +26,16 @@ type connEntry struct {
 	timer  *signal.ActivityTimer
 	cancel context.CancelFunc
 	closed bool
+	// lastInput is the wall-clock time (Unix nanoseconds) the link was opened or last brought a datagram.
+	lastInput atomic.Int64
 }
+
+// linkSleptAfter is how long a link may go without a datagram by the wall clock before it counts as gone. Its
+// inactivity timer ends it 1 to 2 minutes after the last one, but that timer runs on Go's monotonic clock, which
+// stops while the device sleeps (Android, macOS): after a long sleep a link looked a few seconds idle although the
+// path under it may be gone, and lookups through it waited out their timeouts. Awake, the timer always ends a link
+// before this.
+const linkSleptAfter = 150 * time.Second
 
 func (c *connEntry) Close() error {
 	c.timer.SetTimeout(0)
@@ -68,6 +78,17 @@ func (v *Dispatcher) RemoveRay() {
 	}
 }
 
+// Reconnect ends the current link without closing the dispatcher (RemoveRay does both): the next datagram opens a
+// new link through the outbound. Rantau calls it when the device's network changed (app/dns, NetworkChanged).
+func (v *Dispatcher) Reconnect() {
+	v.Lock()
+	defer v.Unlock()
+	if v.conn != nil {
+		v.conn.Close()
+		v.conn = nil
+	}
+}
+
 func (v *Dispatcher) getInboundRay(ctx context.Context, dest net.Destination) (*connEntry, error) {
 	v.Lock()
 	defer v.Unlock()
@@ -78,6 +99,9 @@ func (v *Dispatcher) getInboundRay(ctx context.Context, dest net.Destination) (*
 
 	if v.conn != nil {
 		if v.conn.closed {
+			v.conn = nil
+		} else if time.Now().UnixNano()-v.conn.lastInput.Load() >= int64(linkSleptAfter) {
+			v.conn.Close()
 			v.conn = nil
 		} else {
 			return v.conn, nil
@@ -99,6 +123,7 @@ func (v *Dispatcher) getInboundRay(ctx context.Context, dest net.Destination) (*
 		cancel: cancel,
 	}
 
+	entry.lastInput.Store(time.Now().UnixNano())
 	entry.timer = signal.CancelAfterInactivity(ctx, entry.terminate, time.Minute)
 	v.conn = entry
 	go handleInput(ctx, entry, dest, v.callback, v.callClose)
@@ -150,6 +175,7 @@ func handleInput(ctx context.Context, conn *connEntry, dest net.Destination, cal
 			return
 		}
 		timer.Update()
+		conn.lastInput.Store(time.Now().UnixNano())
 		for _, b := range mb {
 			if b.UDP != nil {
 				dest = *b.UDP

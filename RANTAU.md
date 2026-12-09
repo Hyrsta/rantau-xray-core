@@ -2,10 +2,12 @@
 
 This is the source of Xray-core [v26.10.31](https://github.com/XTLS/Xray-core/tree/v26.10.31) (commit
 `a4a3dff5b20c2faae567b742c172c7b95e75c083`, Go module version
-`v1.260327.1-0.20261031132019-a4a3dff5b20c`) used by Rantau VPN. Tag `v26.10.31-rantau.13` supplies the
-exact source built into the Rantau VPN apps whose licence notices name it (Android, macOS and Windows 2.2.29
-and later), until a newer tag. It differs from `.12` only in the Chinese sites at home option now also taking
-QUIC (HTTP/3), described below.
+`v1.260327.1-0.20261031132019-a4a3dff5b20c`) used by Rantau VPN. Tag `v26.10.31-rantau.14` supplies the
+exact source built into Android, macOS and Windows 2.2.55 and 2.2.56 (their licence notices name `.13`, which
+lacks these changes) and the releases after them that name it, until a newer tag. It differs from `.13` only in
+the faster Smart mode start and the reconnects after a network change or sleep, described below.
+`v26.10.31-rantau.13` supplies Android, macOS and Windows 2.2.29 up to 2.2.54. It differs from `.12` only in the
+Chinese sites at home option now also taking QUIC (HTTP/3), described below.
 `v26.10.31-rantau.12` supplies Android and macOS 2.2.27 and Windows 2.2.27 and 2.2.28, up to the first releases
 naming `.13`. It differs from `.11` only in the Chinese sites at home option described below.
 `v26.10.31-rantau.11` supplies Android, macOS and Windows 2.2.18 up to the first releases naming `.12`.
@@ -39,6 +41,15 @@ Nothing is left out: since v26.9.30 Xray no longer uses the GPL-licensed
 [sing](https://github.com/SagerNet/sing) library, so Shadowsocks 2022 and the rest of the original are
 included as they are.
 
+- **Faster Smart mode start, reconnects after a network change or sleep** (since `.14`).
+  `geodata.SetFixedLists` (`common/geodata/fixed_lists.go`, opt-in per process): lists that are never reloaded
+  are built once and shared (the China list was built four times), without the forced garbage collections at
+  peak memory (`common/geodata/strmatcher/peak_gc.go`), without rule copies kept for a reload and without the
+  text form of each DNS rule; a process that does not call it builds its lists as before. `DNS.NetworkChanged`
+  (`app/dns`) makes the resolvers' UDP links and DNS-over-HTTPS connections reconnect, and `DropPreconnects`
+  (`proxy/vless/outbound/preconnect.go`) drops the reserve connections, when the app reports a network change.
+  Reserve connections, UDP DNS links (`transport/internet/udp/dispatcher.go`) and DNS-over-HTTPS connections are
+  also judged by the wall clock, because Go's monotonic clock stops while Android and macOS sleep.
 - **Chinese sites at home** (`proxy/freedom/mainland_sites.go`, opt-in per instance with
   `freedom.WithMainlandSites`). A TCP connection that freedom carries with a sniffed name (TLS or HTTP), or
   (since `.13`) a UDP flow with a sniffed QUIC name, to a public IPv4 address outside the instance's home list

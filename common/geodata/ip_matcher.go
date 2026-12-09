@@ -2,14 +2,18 @@ package geodata
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"net/netip"
-	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/geodata/strmatcher"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/utils"
 
@@ -868,12 +872,43 @@ func buildGeoIPRulesKey(rules []*GeoIPRule) string {
 }
 
 func (f *IPSetFactory) CreateFromCIDRs(cidrs []*CIDR) (*IPSet, error) {
-	return f.createFrom(func(add func(*CIDR)) error {
-		for _, c := range cidrs {
-			add(c)
-		}
-		return nil
-	})
+	create := func() (*IPSet, error) {
+		return f.createFrom(func(add func(*CIDR)) error {
+			for _, c := range cidrs {
+				add(c)
+			}
+			return nil
+		})
+	}
+	if !FixedLists() {
+		return create()
+	}
+	// Fixed lists (SetFixedLists): the same blocks written into several rules share one set, as a geoip file's
+	// code does. Rantau's China list is in two routing rules and two resolvers' expected addresses.
+	key := buildCIDRsKey(cidrs)
+	f.Lock()
+	defer f.Unlock()
+	if ipset, ok := f.shared.Load(key); ok {
+		return ipset, nil
+	}
+	ipset, err := create()
+	if err == nil {
+		f.shared.Store(key, ipset)
+	}
+	return ipset, err
+}
+
+// buildCIDRsKey names a list of blocks by its content, in order; it cannot equal a geoip key ("file:code,").
+func buildCIDRsKey(cidrs []*CIDR) string {
+	h := sha256.New()
+	var prefix [4]byte
+	for _, c := range cidrs {
+		binary.BigEndian.PutUint32(prefix[:], c.GetPrefix())
+		h.Write(prefix[:])
+		h.Write([]byte{byte(len(c.GetIp()))})
+		h.Write(c.GetIp())
+	}
+	return "cidrs " + strconv.Itoa(len(cidrs)) + " " + hex.EncodeToString(h.Sum(nil))
 }
 
 func (f *IPSetFactory) createFrom(yield func(func(*CIDR)) error) (*IPSet, error) {
@@ -906,8 +941,8 @@ func (f *IPSetFactory) createFrom(yield func(func(*CIDR)) error) (*IPSet, error)
 	}
 
 	// peak mem
-	runtime.GC()
-	defer runtime.GC()
+	strmatcher.PeakMemoryGC()
+	defer strmatcher.PeakMemoryGC()
 
 	ipv4, err := ipv4Builder.IPSet()
 	if err != nil {

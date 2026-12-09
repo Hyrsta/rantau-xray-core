@@ -25,6 +25,9 @@ func (r *DomainRegistry) BuildDomainMatcher(rules []*DomainRule) (DomainMatcher,
 		return nil, err
 	}
 
+	if FixedLists() {
+		return NewDynamicDomainMatcher(nil, m), nil // never reloaded: the rules are not kept
+	}
 	d := NewDynamicDomainMatcher(rules, m)
 	r.matchers.Store(uuid.New(), d)
 	return d, nil

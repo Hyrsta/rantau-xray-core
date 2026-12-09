@@ -225,7 +225,25 @@
 +}
 --- a/app/dns/dns.go
 +++ b/app/dns/dns.go
-@@ -212,6 +212,11 @@
+@@ -105,7 +105,7 @@
+ 				for _, rule := range localTLDsAndDotlessDomainsRules {
+ 					matcherInfos = append(matcherInfos, &DomainMatcherInfo{
+ 						clientIdx:  uint16(clientIdx),
+-						domainRule: rule.String(),
++						domainRule: ruleText(rule),
+ 					})
+ 				}
+ 			}
+@@ -114,7 +114,7 @@
+ 			for _, rule := range ns.Domain {
+ 				matcherInfos = append(matcherInfos, &DomainMatcherInfo{
+ 					clientIdx:  uint16(clientIdx),
+-					domainRule: rule.String(),
++					domainRule: ruleText(rule),
+ 				})
+ 			}
+ 		}
+@@ -212,7 +212,27 @@
  	if s.script != nil {
  		s.script.close()
  	}
@@ -235,9 +253,41 @@
 +		common.Close(client.server)
 +	}
  	return nil
++}
++
++// networkChanger is a name server that keeps a connection open between lookups.
++type networkChanger interface{ networkChanged() }
++
++// NetworkChanged makes the name servers open new connections for their next lookups (Rantau: the engine calls it
++// when the device's network changed). A connection made through the old network may wait on a path that is gone,
++// where nothing closes it: lookups of new names then waited out each resolver's timeout until the link idled out
++// about a minute later. Cached answers are kept.
++func (s *DNS) NetworkChanged() {
++	for _, client := range s.clients {
++		if server, ok := client.server.(networkChanger); ok {
++			server.networkChanged()
++		}
++	}
  }
  
-@@ -383,15 +388,28 @@
+ // IsOwnLink implements proxy.dns.ownLinkVerifier
+@@ -369,6 +389,15 @@
+ 	return clients
+ }
+ 
++// ruleText is a rule as the debug log names it. With fixed lists (geodata.SetFixedLists) it is empty: the text of
++// each of thousands of rules took a protobuf text encoding at every start, and was kept, for a debug line only.
++func ruleText(rule *geodata.DomainRule) string {
++	if geodata.FixedLists() {
++		return ""
++	}
++	return rule.String()
++}
++
+ func logDecision(ctx context.Context, domain string, domainRules []string, clientNames []string) {
+ 	if len(domainRules) > 0 {
+ 		errors.LogDebug(ctx, "domain ", domain, " matches following rules: ", domainRules)
+@@ -383,15 +412,28 @@
  		return dns.ErrEmptyResponse
  	}
  
@@ -268,7 +318,7 @@
  	}
  	if go_errors.Is(noRNF, dns.ErrEmptyResponse) {
  		return dns.ErrEmptyResponse
-@@ -425,58 +443,70 @@
+@@ -425,58 +467,70 @@
  	return nil, 0, mergeQueryErrors(domain, errs)
  }
  
@@ -538,7 +588,106 @@
 +}
 --- a/app/dns/nameserver_doh.go
 +++ b/app/dns/nameserver_doh.go
-@@ -111,6 +111,12 @@
+@@ -8,6 +8,8 @@
+ 	"io"
+ 	"net/http"
+ 	"net/url"
++	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	utls "github.com/refraction-networking/utls"
+@@ -34,8 +36,73 @@
+ 	httpClient      *http.Client
+ 	dohURL          string
+ 	clientIP        net.IP
++
++	connsMu sync.Mutex
++	conns   map[*dohConn]struct{} // open connections to the server, for networkChanged
+ }
+ 
++// dohConn is a connection to the server, known to its name server until it closes.
++type dohConn struct {
++	net.Conn
++	s        *DoHNameServer
++	lastRead atomic.Int64 // wall clock, Unix nanoseconds: opened or last read from
++}
++
++func (c *dohConn) Read(b []byte) (int, error) {
++	n, err := c.Conn.Read(b)
++	if n > 0 {
++		c.lastRead.Store(time.Now().UnixNano())
++	}
++	return n, err
++}
++
++// dohSleptAfter is how long a connection may go without a read by the wall clock before it counts as gone. Awake,
++// HTTP/2 pings a connection after 45 s without a frame (ReadIdleTimeout) and closes it when no answer comes in 15
++// s, so a read always comes sooner. Those timers run on Go's monotonic clock, which stops while the device sleeps
++// (Android, macOS): after a long sleep a connection looked fresh although the path under it may be gone, and
++// lookups through it waited out their timeout.
++const dohSleptAfter = 75 * time.Second
++
++// closeSlept closes the connections that went without a read for dohSleptAfter (the device slept); the lookup
++// about to be sent connects again.
++func (s *DoHNameServer) closeSlept() {
++	now := time.Now().UnixNano()
++	s.connsMu.Lock()
++	var slept []*dohConn
++	for c := range s.conns {
++		if now-c.lastRead.Load() >= int64(dohSleptAfter) {
++			slept = append(slept, c)
++		}
++	}
++	s.connsMu.Unlock()
++	for _, c := range slept {
++		_ = c.Close()
++	}
++}
++
++func (c *dohConn) Close() error {
++	c.s.connsMu.Lock()
++	delete(c.s.conns, c)
++	c.s.connsMu.Unlock()
++	return c.Conn.Close()
++}
++
++// networkChanged closes every connection to the server, a lookup's included (DNS.NetworkChanged): one waiting on
++// the old network's path would get no answer, and HTTP/2 would keep using the connection after that lookup's
++// timeout until its pings failed about a minute later. The next lookup connects again.
++func (s *DoHNameServer) networkChanged() {
++	s.connsMu.Lock()
++	conns := make([]*dohConn, 0, len(s.conns))
++	for c := range s.conns {
++		conns = append(conns, c)
++	}
++	s.connsMu.Unlock()
++	for _, c := range conns {
++		_ = c.Close()
++	}
++	s.httpClient.CloseIdleConnections()
++}
++
+ // NewDoHNameServer creates DOH/DOHL client object for remote/local resolving.
+ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, disableCache bool, serveStale bool, serveExpiredTTL uint32, clientIP net.IP) *DoHNameServer {
+ 	url.Scheme = "https"
+@@ -104,13 +171,27 @@
+ 						return nil, err
+ 					}
+ 				}
+-				return conn, nil
++				tracked := &dohConn{Conn: conn, s: s}
++				tracked.lastRead.Store(time.Now().UnixNano())
++				s.connsMu.Lock()
++				if s.conns == nil {
++					s.conns = map[*dohConn]struct{}{}
++				}
++				s.conns[tracked] = struct{}{}
++				s.connsMu.Unlock()
++				return tracked, nil
+ 			},
+ 		},
+ 	}
  	return s
  }
  
@@ -551,6 +700,15 @@
  // Name implements Server.
  func (s *DoHNameServer) Name() string {
  	return s.cacheController.name
+@@ -164,6 +245,8 @@
+ 		return
+ 	}
+ 
++	s.closeSlept()
++
+ 	var deadline time.Time
+ 	if d, ok := ctx.Deadline(); ok {
+ 		deadline = d
 --- a/app/dns/nameserver_quic.go
 +++ b/app/dns/nameserver_quic.go
 @@ -1,3 +1,5 @@
@@ -614,10 +772,15 @@
  import (
 --- a/app/dns/nameserver_udp.go
 +++ b/app/dns/nameserver_udp.go
-@@ -59,6 +59,13 @@
+@@ -59,6 +59,18 @@
  	return s
  }
  
++// networkChanged ends the link to the server; the next lookup opens a new one (DNS.NetworkChanged).
++func (s *ClassicNameServer) networkChanged() {
++	s.udpServer.Reconnect()
++}
++
 +// Close ends the link to the server and the request timer, see DNS.Close
 +func (s *ClassicNameServer) Close() error {
 +	s.requestsCleanup.Close()
@@ -628,6 +791,111 @@
  // Name implements Server.
  func (s *ClassicNameServer) Name() string {
  	return s.cacheController.name
+--- /dev/null
++++ b/app/dns/network_changed_test.go
+@@ -0,0 +1,102 @@
++package dns
++
++import (
++	"context"
++	"io"
++	"net"
++	"net/url"
++	"testing"
++	"time"
++
++	"golang.org/x/net/http2"
++)
++
++// NetworkChanged closes a DNS over HTTPS server's connections, one in use by a lookup included; the next lookup
++// connects again.
++func TestDoHNetworkChangedClosesItsConnections(t *testing.T) {
++	l, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Close()
++	accepted := make(chan net.Conn, 4)
++	go func() {
++		for {
++			c, err := l.Accept()
++			if err != nil {
++				return
++			}
++			accepted <- c
++		}
++	}()
++	u, _ := url.Parse("https://" + l.Addr().String() + "/dns-query")
++	s := NewDoHNameServer(u, nil, true, false, false, 0, nil) // h2c, dialed directly: no TLS to set up here
++	dial := s.httpClient.Transport.(*http2.Transport).DialTLSContext
++	conn, err := dial(context.Background(), "tcp", l.Addr().String(), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	server := <-accepted
++	if len(s.conns) != 1 {
++		t.Fatalf("%d connections known", len(s.conns))
++	}
++
++	(&DNS{clients: []*Client{{server: s}}}).NetworkChanged()
++	_ = server.SetReadDeadline(time.Now().Add(2 * time.Second))
++	if _, err := server.Read(make([]byte, 1)); err != io.EOF {
++		t.Fatalf("the connection was not closed: %v", err)
++	}
++	if len(s.conns) != 0 {
++		t.Fatalf("%d connections known after the change", len(s.conns))
++	}
++	if _, err := conn.Write([]byte("x")); err == nil {
++		t.Fatal("the closed connection still writes")
++	}
++	if _, err := dial(context.Background(), "tcp", l.Addr().String(), nil); err != nil {
++		t.Fatalf("no new connection after the change: %v", err)
++	}
++	(<-accepted).Close()
++}
++
++// A name server without kept connections is left alone.
++func TestNetworkChangedSkipsOtherServers(t *testing.T) {
++	(&DNS{clients: []*Client{{server: NewLocalNameServer()}}}).NetworkChanged()
++}
++
++// A connection that went without a read for dohSleptAfter by the wall clock (the device slept, and HTTP/2's ping
++// timers with it) is closed before the next lookup; a recent one is kept.
++func TestDoHConnectionIdleThroughASleepIsClosed(t *testing.T) {
++	l, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Close()
++	go func() {
++		for {
++			c, err := l.Accept()
++			if err != nil {
++				return
++			}
++			defer c.Close()
++		}
++	}()
++	u, _ := url.Parse("https://" + l.Addr().String() + "/dns-query")
++	s := NewDoHNameServer(u, nil, true, false, false, 0, nil)
++	dial := s.httpClient.Transport.(*http2.Transport).DialTLSContext
++	if _, err := dial(context.Background(), "tcp", l.Addr().String(), nil); err != nil {
++		t.Fatal(err)
++	}
++	var c *dohConn
++	for c = range s.conns {
++	}
++	c.lastRead.Store(time.Now().Add(-dohSleptAfter + 10*time.Second).UnixNano())
++	s.closeSlept()
++	if len(s.conns) != 1 {
++		t.Fatal("a recently read connection was closed")
++	}
++	c.lastRead.Store(time.Now().Add(-dohSleptAfter).UnixNano())
++	s.closeSlept()
++	if len(s.conns) != 0 {
++		t.Fatal("a connection idle through a sleep was kept")
++	}
++}
 --- /dev/null
 +++ b/app/dns/race_test.go
 @@ -0,0 +1,147 @@
@@ -776,6 +1044,33 @@
 +	_, _, err := server.parallelQuery("a.example", raceOption)
 +	if got := feature_dns.RCodeFromError(err); got != 3 {
 +		t.Fatalf("rcode %d, want 3 (%v)", got, err)
++	}
++}
+--- /dev/null
++++ b/app/dns/rule_text_test.go
+@@ -0,0 +1,24 @@
++package dns
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/xtls/xray-core/common/geodata"
++)
++
++// The debug log's rule text, which fixed lists (geodata.SetFixedLists) do not build.
++func TestRuleTextWithFixedLists(t *testing.T) {
++	rules, err := geodata.ParseDomainRules([]string{"domain:example.com"}, geodata.Domain_Domain)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if text := ruleText(rules[0]); !strings.Contains(text, "example.com") {
++		t.Fatalf("upstream rule text %q", text)
++	}
++	geodata.SetFixedLists(true)
++	t.Cleanup(func() { geodata.SetFixedLists(false) })
++	if text := ruleText(rules[0]); text != "" {
++		t.Fatalf("fixed lists rule text %q", text)
 +	}
 +}
 --- a/app/dns/script.go
@@ -1066,6 +1361,313 @@
  // GetModuleName returns the value of module in `go.mod` file.
  func GetModuleName(pathToProjectRoot string) (string, error) {
  	var moduleName string
+--- a/common/geodata/domain_registry.go
++++ b/common/geodata/domain_registry.go
+@@ -25,6 +25,9 @@
+ 		return nil, err
+ 	}
+ 
++	if FixedLists() {
++		return NewDynamicDomainMatcher(nil, m), nil // never reloaded: the rules are not kept
++	}
+ 	d := NewDynamicDomainMatcher(rules, m)
+ 	r.matchers.Store(uuid.New(), d)
+ 	return d, nil
+--- /dev/null
++++ b/common/geodata/fixed_lists.go
+@@ -0,0 +1,23 @@
++package geodata
++
++import (
++	"sync/atomic"
++
++	"github.com/xtls/xray-core/common/geodata/strmatcher"
++)
++
++var fixedLists atomic.Bool
++
++// SetFixedLists(true) tells this process that its lists are small and never reloaded: Rantau's engine writes its own
++// lists into each configuration and has no geodata app. Matchers then keep no copy of their rules for Reload
++// (the rules of a running core, thousands of sites and address blocks, are freed once its matchers are built),
++// and building them runs no full garbage collections (strmatcher.NoPeakMemoryGC). Reload reloads nothing built
++// after the call. Call it before any core is built; other users of this Xray copy keep upstream behavior, and
++// SetFixedLists(false) returns to it (tests).
++func SetFixedLists(on bool) {
++	fixedLists.Store(on)
++	strmatcher.NoPeakMemoryGC.Store(on)
++}
++
++// FixedLists reports whether fixed lists are set (SetFixedLists).
++func FixedLists() bool { return fixedLists.Load() }
+--- /dev/null
++++ b/common/geodata/fixed_lists_test.go
+@@ -0,0 +1,126 @@
++package geodata
++
++import (
++	"net"
++	"runtime"
++	"testing"
++)
++
++// withFixedLists runs the test with SetFixedLists in effect and restores upstream behavior after it.
++func withFixedLists(t *testing.T) {
++	t.Helper()
++	SetFixedLists(true)
++	t.Cleanup(func() { SetFixedLists(false) })
++}
++
++func cidrRules(t *testing.T, blocks ...string) []*IPRule {
++	t.Helper()
++	rules, err := ParseIPRules(blocks)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return rules
++}
++
++// Upstream keeps each matcher's rules for Reload; fixed lists keep none, and the matcher works the same.
++func TestFixedListsKeepNoRules(t *testing.T) {
++	rules := cidrRules(t, "10.0.0.0/8")
++	upstream, err := IPReg.BuildIPMatcher(rules)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if upstream.(*DynamicIPMatcher).rules == nil {
++		t.Fatal("upstream: the rules are kept for Reload")
++	}
++	domains, err := ParseDomainRules([]string{"domain:example.com"}, Domain_Domain)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	withFixedLists(t)
++	fixed, err := IPReg.BuildIPMatcher(rules)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if fixed.(*DynamicIPMatcher).rules != nil {
++		t.Fatal("fixed lists: rules kept")
++	}
++	if !fixed.Match(net.ParseIP("10.1.2.3")) || fixed.Match(net.ParseIP("11.1.2.3")) {
++		t.Fatal("fixed lists: the matcher changed")
++	}
++	names, err := DomainReg.BuildDomainMatcher(domains)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if names.(*DynamicDomainMatcher).rules != nil {
++		t.Fatal("fixed lists: domain rules kept")
++	}
++	if !names.MatchAny("www.example.com") || names.MatchAny("example.org") {
++		t.Fatal("fixed lists: the domain matcher changed")
++	}
++	if err := IPReg.Reload(); err != nil {
++		t.Fatalf("Reload with matchers that keep no rules: %v", err)
++	}
++	if err := DomainReg.Reload(); err != nil {
++		t.Fatalf("Reload with matchers that keep no rules: %v", err)
++	}
++}
++
++// With fixed lists the same blocks build one set, however many rules carry them; other blocks their own.
++func TestFixedListsShareEqualBlocks(t *testing.T) {
++	f := newIPSetFactory()
++	parse := func(blocks ...string) []*CIDR {
++		var cidrs []*CIDR
++		for _, r := range cidrRules(t, blocks...) {
++			cidrs = append(cidrs, r.Value.(*IPRule_Custom).Custom.Cidr)
++		}
++		return cidrs
++	}
++	a1, _ := f.CreateFromCIDRs(parse("1.0.1.0/24", "36.0.0.0/8"))
++	a2, _ := f.CreateFromCIDRs(parse("1.0.1.0/24", "36.0.0.0/8"))
++	if a1 == a2 {
++		t.Fatal("upstream: each rule builds its own set")
++	}
++
++	withFixedLists(t)
++	b1, _ := f.CreateFromCIDRs(parse("1.0.1.0/24", "36.0.0.0/8"))
++	b2, _ := f.CreateFromCIDRs(parse("1.0.1.0/24", "36.0.0.0/8"))
++	other, _ := f.CreateFromCIDRs(parse("1.0.1.0/24", "36.0.0.0/9"))
++	v6, _ := f.CreateFromCIDRs(parse("1.0.1.0/24", "2400:3200::/32"))
++	if b1 != b2 {
++		t.Fatal("fixed lists: equal blocks built twice")
++	}
++	if other == b1 || v6 == b1 || v6 == other {
++		t.Fatal("fixed lists: different blocks share a set")
++	}
++	match := func(set *IPSet, ip string) bool {
++		return (&HeuristicIPMatcher{ipset: set}).Match(net.ParseIP(ip))
++	}
++	if !match(b1, "36.200.0.1") || match(other, "36.200.0.1") || !match(v6, "2400:3200::1") {
++		t.Fatal("fixed lists: a shared set matches the wrong addresses")
++	}
++}
++
++// Building matchers runs full collections upstream ("peak mem") and none with fixed lists.
++func TestFixedListsRunNoCollections(t *testing.T) {
++	build := func() uint32 {
++		var before, after runtime.MemStats
++		runtime.ReadMemStats(&before)
++		if _, err := IPReg.BuildIPMatcher(cidrRules(t, "10.0.0.0/8", "192.168.0.0/16")); err != nil {
++			t.Fatal(err)
++		}
++		domains, _ := ParseDomainRules([]string{"domain:example.com", "full:www.example.org"}, Domain_Domain)
++		if _, err := DomainReg.BuildDomainMatcher(domains); err != nil {
++			t.Fatal(err)
++		}
++		runtime.ReadMemStats(&after)
++		return after.NumForcedGC - before.NumForcedGC
++	}
++	if n := build(); n == 0 {
++		t.Fatal("upstream: no collections while building")
++	}
++	withFixedLists(t)
++	if n := build(); n != 0 {
++		t.Fatalf("fixed lists: %d collections while building", n)
++	}
++}
+--- a/common/geodata/geodat_loader.go
++++ b/common/geodata/geodat_loader.go
+@@ -4,12 +4,12 @@
+ 	"bufio"
+ 	"bytes"
+ 	"io"
+-	"runtime"
+ 	"slices"
+ 	"strings"
+ 	"unicode/utf8"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/geodata/strmatcher"
+ 	"github.com/xtls/xray-core/common/platform/filesystem"
+ 
+ 	"google.golang.org/protobuf/encoding/protowire"
+@@ -29,7 +29,7 @@
+ }
+ 
+ func loadFile(file, code string) ([]byte, error) {
+-	runtime.GC() // peak mem
++	strmatcher.PeakMemoryGC() // peak mem
+ 	r, size, err := filesystem.OpenAsset(file)
+ 	if err != nil {
+ 		return nil, errors.New("failed to open ", file).Base(err)
+@@ -47,7 +47,7 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer runtime.GC() // peak mem
++	defer strmatcher.PeakMemoryGC() // peak mem
+ 	var geoip GeoIP
+ 	if err := proto.Unmarshal(bs, &geoip); err != nil {
+ 		return nil, errors.New("error unmarshal IP in ", file, ":", code).Base(err)
+@@ -59,7 +59,7 @@
+ // that has all the "@"-separated attrs. It decodes the entry while reading the file instead of
+ // unmarshalling it into a []*Domain, so value is only valid during fn.
+ func loadSite(file, code, attrs string, fn func(Domain_Type, []byte)) error {
+-	runtime.GC() // peak mem
++	strmatcher.PeakMemoryGC() // peak mem
+ 	r, size, err := filesystem.OpenAsset(file)
+ 	if err != nil {
+ 		return errors.New("failed to open ", file).Base(err)
+--- a/common/geodata/ip_matcher.go
++++ b/common/geodata/ip_matcher.go
+@@ -2,14 +2,18 @@
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
++	"encoding/binary"
++	"encoding/hex"
+ 	"net/netip"
+-	"runtime"
+ 	"slices"
+ 	"sort"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/geodata/strmatcher"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/utils"
+ 
+@@ -868,14 +872,45 @@
+ }
+ 
+ func (f *IPSetFactory) CreateFromCIDRs(cidrs []*CIDR) (*IPSet, error) {
+-	return f.createFrom(func(add func(*CIDR)) error {
+-		for _, c := range cidrs {
+-			add(c)
+-		}
+-		return nil
+-	})
++	create := func() (*IPSet, error) {
++		return f.createFrom(func(add func(*CIDR)) error {
++			for _, c := range cidrs {
++				add(c)
++			}
++			return nil
++		})
++	}
++	if !FixedLists() {
++		return create()
++	}
++	// Fixed lists (SetFixedLists): the same blocks written into several rules share one set, as a geoip file's
++	// code does. Rantau's China list is in two routing rules and two resolvers' expected addresses.
++	key := buildCIDRsKey(cidrs)
++	f.Lock()
++	defer f.Unlock()
++	if ipset, ok := f.shared.Load(key); ok {
++		return ipset, nil
++	}
++	ipset, err := create()
++	if err == nil {
++		f.shared.Store(key, ipset)
++	}
++	return ipset, err
+ }
+ 
++// buildCIDRsKey names a list of blocks by its content, in order; it cannot equal a geoip key ("file:code,").
++func buildCIDRsKey(cidrs []*CIDR) string {
++	h := sha256.New()
++	var prefix [4]byte
++	for _, c := range cidrs {
++		binary.BigEndian.PutUint32(prefix[:], c.GetPrefix())
++		h.Write(prefix[:])
++		h.Write([]byte{byte(len(c.GetIp()))})
++		h.Write(c.GetIp())
++	}
++	return "cidrs " + strconv.Itoa(len(cidrs)) + " " + hex.EncodeToString(h.Sum(nil))
++}
++
+ func (f *IPSetFactory) createFrom(yield func(func(*CIDR)) error) (*IPSet, error) {
+ 	var ipv4Builder, ipv6Builder netipx.IPSetBuilder
+ 
+@@ -906,8 +941,8 @@
+ 	}
+ 
+ 	// peak mem
+-	runtime.GC()
+-	defer runtime.GC()
++	strmatcher.PeakMemoryGC()
++	defer strmatcher.PeakMemoryGC()
+ 
+ 	ipv4, err := ipv4Builder.IPSet()
+ 	if err != nil {
+--- a/common/geodata/ip_registry.go
++++ b/common/geodata/ip_registry.go
+@@ -26,6 +26,9 @@
+ 		return nil, err
+ 	}
+ 
++	if FixedLists() {
++		return NewDynamicIPMatcher(nil, m), nil // never reloaded: the rules are not kept
++	}
+ 	d := NewDynamicIPMatcher(rules, m)
+ 	r.matchers.Store(uuid.New(), d)
+ 	return d, nil
 --- a/common/geodata/lua.go
 +++ b/common/geodata/lua.go
 @@ -1,3 +1,5 @@
@@ -1082,6 +1684,86 @@
  package geodata
  
  import (
+--- a/common/geodata/strmatcher/indexmatcher_mph.go
++++ b/common/geodata/strmatcher/indexmatcher_mph.go
+@@ -1,7 +1,5 @@
+ package strmatcher
+ 
+-import "runtime"
+-
+ // A MphIndexMatcher is divided into three parts:
+ // 1. `full` and `domain` patterns are matched by Rabin-Karp algorithm and minimal perfect hash table;
+ // 2. `substr` patterns are matched by ac automaton;
+@@ -51,15 +49,15 @@
+ // Build implements IndexMatcher.Build.
+ func (g *MphIndexMatcher) Build() error {
+ 	if g.mph != nil {
+-		runtime.GC() // peak mem
++		PeakMemoryGC() // peak mem
+ 		if err := g.mph.Build(); err != nil {
+ 			return err
+ 		}
+ 	}
+-	runtime.GC() // peak mem
++	PeakMemoryGC() // peak mem
+ 	if g.ac != nil {
+ 		g.ac.Build()
+-		runtime.GC() // peak mem
++		PeakMemoryGC() // peak mem
+ 	}
+ 	return nil
+ }
+--- /dev/null
++++ b/common/geodata/strmatcher/peak_gc.go
+@@ -0,0 +1,19 @@
++package strmatcher
++
++import (
++	"runtime"
++	"sync/atomic"
++)
++
++// NoPeakMemoryGC, when set, stops the full garbage collections run while matchers are built ("peak mem"). Those
++// keep peak memory low while large geosite and geoip files load on small routers, but each blocks its caller for a
++// whole collection. Rantau's engine builds small lists of its own at every connect and sets it through
++// geodata.SetFixedLists; other users of this Xray copy keep the collections.
++var NoPeakMemoryGC atomic.Bool
++
++// PeakMemoryGC runs a full collection unless NoPeakMemoryGC is set.
++func PeakMemoryGC() {
++	if !NoPeakMemoryGC.Load() {
++		runtime.GC()
++	}
++}
+--- a/common/geodata/strmatcher/valuematcher_mph.go
++++ b/common/geodata/strmatcher/valuematcher_mph.go
+@@ -1,7 +1,5 @@
+ package strmatcher
+ 
+-import "runtime"
+-
+ // A MphValueMatcher is divided into three parts:
+ // 1. `full` and `domain` patterns are matched by Rabin-Karp algorithm and minimal perfect hash table;
+ // 2. `substr` patterns are matched by ac automaton;
+@@ -45,15 +43,15 @@
+ // Build implements ValueMatcher.Build.
+ func (g *MphValueMatcher) Build() error {
+ 	if g.mph != nil {
+-		runtime.GC() // peak mem
++		PeakMemoryGC() // peak mem
+ 		if err := g.mph.Build(); err != nil {
+ 			return err
+ 		}
+ 	}
+-	runtime.GC() // peak mem
++	PeakMemoryGC() // peak mem
+ 	if g.ac != nil {
+ 		g.ac.Build()
+-		runtime.GC() // peak mem
++		PeakMemoryGC() // peak mem
+ 	}
+ 	return nil
+ }
 --- a/common/log/lua.go
 +++ b/common/log/lua.go
 @@ -1,3 +1,5 @@
@@ -3307,7 +3989,7 @@
  }
 --- /dev/null
 +++ b/proxy/vless/outbound/preconnect.go
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,353 @@
 +package outbound
 +
 +import (
@@ -3384,6 +4066,44 @@
 +	lastDemand  time.Time
 +	closed      bool
 +	wg          sync.WaitGroup
++	// path counts DropPreconnects: a spare whose dial began before the last drop went through the old network.
++	path uint64
++}
++
++// pools are the open reserves, for DropPreconnects.
++var pools struct {
++	sync.Mutex
++	open map[*preconnectPool]struct{}
++}
++
++// DropPreconnects closes every ready spare and the ones still being dialed: the device's network changed (the
++// Rantau engine calls it when the app says so), and a spare made through the old network may wait on a path that
++// is gone, where nothing closes it (no FIN, no reset), so the 2 ms check passes it and the request that takes it
++// waits until it gives up. The next request dials through the new network and refills the reserve as before.
++// Earlier dial failures stop holding refills back: they were the old network's.
++func DropPreconnects() {
++	pools.Lock()
++	open := make([]*preconnectPool, 0, len(pools.open))
++	for p := range pools.open {
++		open = append(open, p)
++	}
++	pools.Unlock()
++	for _, p := range open {
++		p.drop()
++	}
++}
++
++func (p *preconnectPool) drop() {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.path++
++	for _, spare := range p.ready {
++		spare.timer.Stop()
++		discardPreconnect(spare.conn)
++	}
++	p.ready = nil
++	p.failures = 0
++	p.nextTry = time.Time{}
 +}
 +
 +func newPreconnectPool(limit int, dial func(context.Context) (stat.Connection, error)) *preconnectPool {
@@ -3391,7 +4111,14 @@
 +		limit = preconnectMax
 +	}
 +	ctx, cancel := context.WithCancel(context.Background())
-+	return &preconnectPool{ctx: ctx, cancel: cancel, dial: dial, limit: limit, policy: preconnectBuildPolicy, dialTimeout: preconnectDialTimeout}
++	p := &preconnectPool{ctx: ctx, cancel: cancel, dial: dial, limit: limit, policy: preconnectBuildPolicy, dialTimeout: preconnectDialTimeout}
++	pools.Lock()
++	if pools.open == nil {
++		pools.open = map[*preconnectPool]struct{}{}
++	}
++	pools.open[p] = struct{}{}
++	pools.Unlock()
++	return p
 +}
 +
 +// lifetime spreads spares over [ttlMin, ttlMax] so their closes do not tick at a fixed interval.
@@ -3441,7 +4168,7 @@
 +		s := p.ready[0]
 +		p.ready = p.ready[1:]
 +		s.timer.Stop()
-+		if now.Before(s.expires) {
++		if spareFresh(now, s.expires) {
 +			spare = s
 +			break
 +		}
@@ -3466,8 +4193,16 @@
 +	for len(p.ready)+p.inFlight < p.limit {
 +		p.inFlight++
 +		p.wg.Add(1)
-+		go p.fill(life)
++		go p.fill(life, p.path)
 +	}
++}
++
++// spareFresh tells a spare inside its lifetime by both of Go's clocks. The monotonic one, which timers and time
++// comparisons use, stops while the device sleeps (Android, macOS), so after a sleep a spare made just before it
++// looked seconds old, although the server closed it long ago (it waits 60 s for a first request) and that close may
++// never have reached the device. The wall clock goes on through a sleep.
++func spareFresh(now, expires time.Time) bool {
++	return now.Before(expires) && now.Round(0).Before(expires.Round(0))
 +}
 +
 +// preconnectAlive reports whether an unused spare is still open. It reads through
@@ -3488,7 +4223,8 @@
 +	return conn.SetReadDeadline(time.Time{}) == nil
 +}
 +
-+func (p *preconnectPool) fill(life time.Duration) {
++// fill dials one spare; path is the pool's network when the dial was started (refillLocked, under mu).
++func (p *preconnectPool) fill(life time.Duration, path uint64) {
 +	defer p.wg.Done()
 +	ctx, cancel := context.WithTimeout(p.ctx, p.dialTimeout)
 +	preconnectDials.Add(1)
@@ -3497,11 +4233,11 @@
 +	p.mu.Lock()
 +	defer p.mu.Unlock()
 +	p.inFlight--
-+	if err != nil || p.closed {
++	if err != nil || p.closed || p.path != path {
 +		if conn != nil {
 +			discardPreconnect(conn)
 +		}
-+		if err != nil && !p.closed {
++		if err != nil && !p.closed && p.path == path {
 +			if p.failures < 5 {
 +				p.failures++
 +			}
@@ -3549,6 +4285,9 @@
 +}
 +
 +func (p *preconnectPool) Close() {
++	pools.Lock()
++	delete(pools.open, p)
++	pools.Unlock()
 +	p.mu.Lock()
 +	p.closed = true
 +	p.cancel()
@@ -3603,6 +4342,131 @@
 +	pool := h.prePool
 +	h.preMu.Unlock()
 +	return pool.Take()
++}
+--- /dev/null
++++ b/proxy/vless/outbound/preconnect_drop_test.go
+@@ -0,0 +1,122 @@
++package outbound
++
++import (
++	"context"
++	"errors"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// A network change drops the ready spares and the ones still being dialed; the next request refills as before.
++func TestPreconnectDropClosesReadyAndInFlightSpares(t *testing.T) {
++	dialed := make(chan *trackedConn, 8)
++	hold := make(chan struct{})
++	var held atomic.Bool
++	p := newPreconnectPool(2, func(context.Context) (stat.Connection, error) {
++		if held.Load() {
++			<-hold
++		}
++		c := &trackedConn{}
++		dialed <- c
++		return c, nil
++	})
++	defer p.Close()
++	p.Take()
++	eventually(t, func() bool { return readyCount(p) == 2 })
++	old := []*trackedConn{<-dialed, <-dialed}
++
++	DropPreconnects()
++	if readyCount(p) != 0 || old[0].closed.Load() != 1 || old[1].closed.Load() != 1 {
++		t.Fatal("ready spares of the old network kept")
++	}
++
++	// Dials that began before a drop went through the old network: closed when they land, never handed out.
++	held.Store(true)
++	if p.Take() != nil {
++		t.Fatal("a spare after the drop")
++	}
++	DropPreconnects()
++	close(hold)
++	late := []*trackedConn{<-dialed, <-dialed}
++	eventually(t, func() bool { return late[0].closed.Load() == 1 && late[1].closed.Load() == 1 })
++	if readyCount(p) != 0 {
++		t.Fatal("a spare dialed through the old network was kept")
++	}
++
++	held.Store(false)
++	p.Take()
++	eventually(t, func() bool { return readyCount(p) == 2 })
++	if p.Take() == nil {
++		t.Fatal("the reserve did not refill after the change")
++	}
++}
++
++// Failures on the old network stop holding refills back after a drop.
++func TestPreconnectDropClearsTheOldNetworksBackoff(t *testing.T) {
++	var fail atomic.Bool
++	fail.Store(true)
++	var calls atomic.Int32
++	p := newPreconnectPool(1, func(context.Context) (stat.Connection, error) {
++		calls.Add(1)
++		if fail.Load() {
++			return nil, errors.New("offline")
++		}
++		return &trackedConn{}, nil
++	})
++	defer p.Close()
++	p.Take()
++	eventually(t, func() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.failures == 1 && p.inFlight == 0 })
++	fail.Store(false)
++	DropPreconnects()
++	p.Take()
++	eventually(t, func() bool { return readyCount(p) == 1 })
++	if calls.Load() != 2 {
++		t.Fatalf("%d dials", calls.Load())
++	}
++}
++
++// A closed pool is no longer reached by DropPreconnects.
++func TestPreconnectCloseLeavesTheOpenPools(t *testing.T) {
++	p := newPreconnectPool(1, func(context.Context) (stat.Connection, error) { return &trackedConn{}, nil })
++	p.Close()
++	pools.Lock()
++	_, open := pools.open[p]
++	pools.Unlock()
++	if open {
++		t.Fatal("closed pool still listed")
++	}
++	DropPreconnects()
++}
++
++// A spare is past its lifetime as soon as either clock says so. Go's monotonic clock stops while the device sleeps;
++// a time without a monotonic reading (here: what the wall clock reads after a sleep) is compared by the wall clock.
++func TestPreconnectSparesExpireByTheWallClock(t *testing.T) {
++	expires := time.Now().Add(30 * time.Second)
++	if !spareFresh(time.Now(), expires) {
++		t.Fatal("a new spare is not fresh")
++	}
++	if spareFresh(time.Now().Add(10*time.Minute).Round(0), expires) {
++		t.Fatal("ten minutes later by the wall clock the spare is still fresh")
++	}
++	if spareFresh(time.Now().Add(31*time.Second), expires) {
++		t.Fatal("a spare past its lifetime is fresh")
++	}
++
++	conn := &trackedConn{}
++	p := newPreconnectPool(1, func(context.Context) (stat.Connection, error) { return conn, nil })
++	defer p.Close()
++	p.Take()
++	eventually(t, func() bool { return readyCount(p) == 1 })
++	p.mu.Lock()
++	p.ready[0].expires = time.Now().Add(-time.Second).Round(0) // its wall time has passed
++	p.mu.Unlock()
++	if p.Take() != nil {
++		t.Fatal("a spare past its wall-clock lifetime was handed out")
++	}
++	if conn.closed.Load() != 1 {
++		t.Fatal("the stale spare was not closed")
++	}
 +}
 --- /dev/null
 +++ b/proxy/vless/outbound/preconnect_policy.go
@@ -5171,3 +6035,207 @@
  func TestECHDialFail(t *testing.T) {
  	config := &Config{
  		ServerName:    "cloudflare.com",
+--- a/transport/internet/udp/dispatcher.go
++++ b/transport/internet/udp/dispatcher.go
+@@ -5,6 +5,7 @@
+ 	goerrors "errors"
+ 	"io"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+@@ -25,8 +26,17 @@
+ 	timer  *signal.ActivityTimer
+ 	cancel context.CancelFunc
+ 	closed bool
++	// lastInput is the wall-clock time (Unix nanoseconds) the link was opened or last brought a datagram.
++	lastInput atomic.Int64
+ }
+ 
++// linkSleptAfter is how long a link may go without a datagram by the wall clock before it counts as gone. Its
++// inactivity timer ends it 1 to 2 minutes after the last one, but that timer runs on Go's monotonic clock, which
++// stops while the device sleeps (Android, macOS): after a long sleep a link looked a few seconds idle although the
++// path under it may be gone, and lookups through it waited out their timeouts. Awake, the timer always ends a link
++// before this.
++const linkSleptAfter = 150 * time.Second
++
+ func (c *connEntry) Close() error {
+ 	c.timer.SetTimeout(0)
+ 	return nil
+@@ -62,6 +72,17 @@
+ 	v.Lock()
+ 	defer v.Unlock()
+ 	v.closed = true
++	if v.conn != nil {
++		v.conn.Close()
++		v.conn = nil
++	}
++}
++
++// Reconnect ends the current link without closing the dispatcher (RemoveRay does both): the next datagram opens a
++// new link through the outbound. Rantau calls it when the device's network changed (app/dns, NetworkChanged).
++func (v *Dispatcher) Reconnect() {
++	v.Lock()
++	defer v.Unlock()
+ 	if v.conn != nil {
+ 		v.conn.Close()
+ 		v.conn = nil
+@@ -79,6 +100,9 @@
+ 	if v.conn != nil {
+ 		if v.conn.closed {
+ 			v.conn = nil
++		} else if time.Now().UnixNano()-v.conn.lastInput.Load() >= int64(linkSleptAfter) {
++			v.conn.Close()
++			v.conn = nil
+ 		} else {
+ 			return v.conn, nil
+ 		}
+@@ -99,6 +123,7 @@
+ 		cancel: cancel,
+ 	}
+ 
++	entry.lastInput.Store(time.Now().UnixNano())
+ 	entry.timer = signal.CancelAfterInactivity(ctx, entry.terminate, time.Minute)
+ 	v.conn = entry
+ 	go handleInput(ctx, entry, dest, v.callback, v.callClose)
+@@ -150,6 +175,7 @@
+ 			return
+ 		}
+ 		timer.Update()
++		conn.lastInput.Store(time.Now().UnixNano())
+ 		for _, b := range mb {
+ 			if b.UDP != nil {
+ 				dest = *b.UDP
+--- /dev/null
++++ b/transport/internet/udp/reconnect_test.go
+@@ -0,0 +1,66 @@
++package udp_test
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol/udp"
++	"github.com/xtls/xray-core/transport"
++	. "github.com/xtls/xray-core/transport/internet/udp"
++	"github.com/xtls/xray-core/transport/pipe"
++)
++
++// Reconnect ends the current link and the next datagram opens a new one; the dispatcher stays open (RemoveRay
++// closes it for good).
++func TestReconnectOpensANewLinkForTheNextDatagram(t *testing.T) {
++	var links atomic.Int32
++	var first *pipe.Reader
++	td := &TestDispatcher{OnDispatch: func(ctx context.Context, dest net.Destination) (*transport.Link, error) {
++		up, upWriter := pipe.New(pipe.WithSizeLimit(1024))
++		down, _ := pipe.New(pipe.WithSizeLimit(1024))
++		if links.Add(1) == 1 {
++			first = up
++		}
++		return &transport.Link{Reader: down, Writer: upWriter}, nil
++	}}
++	dispatcher := NewDispatcher(td, func(context.Context, *udp.Packet) {})
++	dest := net.UDPDestination(net.LocalHostIP, 53)
++	send := func() {
++		b := buf.New()
++		b.WriteString("query")
++		dispatcher.Dispatch(context.Background(), dest, b)
++	}
++	send()
++	send()
++	if links.Load() != 1 {
++		t.Fatalf("%d links for one destination", links.Load())
++	}
++	dispatcher.Reconnect()
++	done := make(chan struct{})
++	go func() {
++		for {
++			if _, err := first.ReadMultiBuffer(); err != nil {
++				close(done)
++				return
++			}
++		}
++	}()
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("the old link was not ended")
++	}
++	send()
++	if links.Load() != 2 {
++		t.Fatalf("%d links after Reconnect, want a new one", links.Load())
++	}
++	dispatcher.RemoveRay()
++	send()
++	if links.Load() != 2 {
++		t.Fatal("a link after RemoveRay")
++	}
++}
+--- /dev/null
++++ b/transport/internet/udp/slept_test.go
+@@ -0,0 +1,60 @@
++package udp
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol/udp"
++	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/pipe"
++)
++
++type countingDispatcher struct {
++	routing.Dispatcher
++	links atomic.Int32
++}
++
++func (d *countingDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
++	d.links.Add(1)
++	_, up := pipe.New(pipe.WithSizeLimit(1024))
++	down, _ := pipe.New(pipe.WithSizeLimit(1024))
++	return &transport.Link{Reader: down, Writer: up}, nil
++}
++
++// A link that went without a datagram for linkSleptAfter by the wall clock (the device slept, and the monotonic
++// inactivity timer with it) is replaced at the next datagram; a recent one is kept.
++func TestALinkIdleThroughASleepIsReplaced(t *testing.T) {
++	d := &countingDispatcher{}
++	v := NewDispatcher(d, func(context.Context, *udp.Packet) {})
++	defer v.RemoveRay()
++	dest := net.UDPDestination(net.LocalHostIP, 53)
++	send := func() {
++		b := buf.New()
++		b.WriteString("query")
++		v.Dispatch(context.Background(), dest, b)
++	}
++	send()
++	v.Lock()
++	v.conn.lastInput.Store(time.Now().Add(-linkSleptAfter + 10*time.Second).UnixNano())
++	v.Unlock()
++	send()
++	if d.links.Load() != 1 {
++		t.Fatal("a link idle for less than linkSleptAfter was replaced")
++	}
++	v.Lock()
++	old := v.conn
++	v.conn.lastInput.Store(time.Now().Add(-linkSleptAfter).UnixNano())
++	v.Unlock()
++	send()
++	if d.links.Load() != 2 {
++		t.Fatal("a link idle through a sleep was kept")
++	}
++	if !old.closed {
++		t.Fatal("the replaced link was not ended")
++	}
++}

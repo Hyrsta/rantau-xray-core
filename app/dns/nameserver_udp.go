@@ -59,6 +59,11 @@ func NewClassicNameServer(address net.Destination, dispatcher routing.Dispatcher
 	return s
 }
 
+// networkChanged ends the link to the server; the next lookup opens a new one (DNS.NetworkChanged).
+func (s *ClassicNameServer) networkChanged() {
+	s.udpServer.Reconnect()
+}
+
 // Close ends the link to the server and the request timer, see DNS.Close
 func (s *ClassicNameServer) Close() error {
 	s.requestsCleanup.Close()
