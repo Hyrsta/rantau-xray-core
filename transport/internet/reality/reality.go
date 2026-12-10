@@ -310,7 +310,17 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		time.Sleep(time.Duration(crypto.RandBetween(config.SpiderY[8], config.SpiderY[9])) * time.Millisecond) // return
 		return nil, errors.New("REALITY: processed invalid connection")
 	}
+	uConn.dropHandshakeState()
 	return uConn, nil
+}
+
+// dropHandshakeState lets go of what only the handshake used (Rantau, 2026-12-10): its key shares' private keys (a
+// 9 KB ML-KEM-768 key with the Chrome fingerprint), both hello messages and the secrets kept beside them, which stayed
+// with the connection for its whole life, about a third of an idle connection's memory. A TLS 1.3 connection reads
+// none of them again: records, key updates and session tickets (disabled here) use the Conn's own state, and Vision
+// reaches the Conn itself. Only after a verified handshake; the camouflage path above keeps the connection as it is.
+func (c *UConn) dropHandshakeState() {
+	c.HandshakeState = utls.PubClientHandshakeState{C: c.HandshakeState.C}
 }
 
 var (

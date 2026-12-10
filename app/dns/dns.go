@@ -29,15 +29,31 @@ type DNS struct {
 	clients                []*Client
 	ctx                    context.Context
 	domainMatcher          geodata.DomainMatcher
-	matcherInfos           []*DomainMatcherInfo
+	matcherInfos           domainMatcherInfos
 	checkSystem            bool
 	script                 *scriptEngine
 }
 
-// DomainMatcherInfo contains information attached to index returned by Server.domainMatcher.
-type DomainMatcherInfo struct {
-	clientIdx  uint16
-	domainRule string
+// domainMatcherInfos is what each index Server.domainMatcher returns names: its client, and its rule's text for the
+// debug log, kept only when the rules have one (ruleText). Rantau, 2026-12-10: before, a struct and a pointer to it for
+// each rule; the engine's China list in two resolvers made that 0.4 MB of a running core's 1.4 MB.
+type domainMatcherInfos struct {
+	clients []uint16
+	rules   []string
+}
+
+func (m *domainMatcherInfos) add(clientIdx int, rule *geodata.DomainRule) {
+	m.clients = append(m.clients, uint16(clientIdx))
+	if !geodata.FixedLists() { // with fixed lists no rule has a text
+		m.rules = append(m.rules, ruleText(rule))
+	}
+}
+
+func (m *domainMatcherInfos) rule(index uint32) string {
+	if int(index) < len(m.rules) {
+		return m.rules[index]
+	}
+	return ""
 }
 
 // New creates a new DNS server with given configuration.
@@ -93,7 +109,7 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 	}
 
 	clients := make([]*Client, 0, len(config.NameServer))
-	matcherInfos := make([]*DomainMatcherInfo, 0)
+	var matcherInfos domainMatcherInfos
 	effectiveRules := make([]*geodata.DomainRule, 0)
 
 	for _, ns := range config.NameServer {
@@ -103,19 +119,13 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 			if isLocalNameServer {
 				effectiveRules = append(effectiveRules, localTLDsAndDotlessDomainsRules...)
 				for _, rule := range localTLDsAndDotlessDomainsRules {
-					matcherInfos = append(matcherInfos, &DomainMatcherInfo{
-						clientIdx:  uint16(clientIdx),
-						domainRule: ruleText(rule),
-					})
+					matcherInfos.add(clientIdx, rule)
 				}
 			}
 
 			effectiveRules = append(effectiveRules, ns.Domain...)
 			for _, rule := range ns.Domain {
-				matcherInfos = append(matcherInfos, &DomainMatcherInfo{
-					clientIdx:  uint16(clientIdx),
-					domainRule: ruleText(rule),
-				})
+				matcherInfos.add(clientIdx, rule)
 			}
 		}
 
@@ -340,14 +350,14 @@ func (s *DNS) sortClients(domain string) []*Client {
 			return matchSlice[i] < matchSlice[j]
 		})
 		for _, match := range matchSlice {
-			info := s.matcherInfos[match]
-			client := s.clients[info.clientIdx]
-			domainRule := info.domainRule
-			domainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, info.clientIdx))
-			if clientUsed[info.clientIdx] {
+			clientIdx := s.matcherInfos.clients[match]
+			client := s.clients[clientIdx]
+			domainRule := s.matcherInfos.rule(match)
+			domainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, clientIdx))
+			if clientUsed[clientIdx] {
 				continue
 			}
-			clientUsed[info.clientIdx] = true
+			clientUsed[clientIdx] = true
 			clients = append(clients, client)
 			clientNames = append(clientNames, client.Name())
 			hasMatch = true

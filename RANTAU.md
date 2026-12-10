@@ -2,10 +2,12 @@
 
 This is the source of Xray-core [v26.10.31](https://github.com/XTLS/Xray-core/tree/v26.10.31) (commit
 `a4a3dff5b20c2faae567b742c172c7b95e75c083`, Go module version
-`v1.260327.1-0.20261031132019-a4a3dff5b20c`) used by Rantau VPN. Tag `v26.10.31-rantau.14` supplies the
-exact source built into Android, macOS and Windows 2.2.55 and 2.2.56 (their licence notices name `.13`, which
-lacks these changes) and the releases after them that name it, until a newer tag. It differs from `.13` only in
-the faster Smart mode start and the reconnects after a network change or sleep, described below.
+`v1.260327.1-0.20261031132019-a4a3dff5b20c`) used by Rantau VPN. Tag `v26.10.31-rantau.15` supplies the
+source built into Android, macOS and Windows 2.2.57 and the releases after them that name it, until a newer tag.
+It differs from `.14` only in the lighter start, fewer wake-ups and smaller memory described below.
+`v26.10.31-rantau.14` supplies the exact source built into Android, macOS and Windows 2.2.55 and 2.2.56 (their
+licence notices name `.13`, which lacks these changes). It differs from `.13` only in the faster Smart mode
+start and the reconnects after a network change or sleep, described below.
 `v26.10.31-rantau.13` supplies Android, macOS and Windows 2.2.29 up to 2.2.54. It differs from `.12` only in the
 Chinese sites at home option now also taking QUIC (HTTP/3), described below.
 `v26.10.31-rantau.12` supplies Android and macOS 2.2.27 and Windows 2.2.27 and 2.2.28, up to the first releases
@@ -41,6 +43,17 @@ Nothing is left out: since v26.9.30 Xray no longer uses the GPL-licensed
 [sing](https://github.com/SagerNet/sing) library, so Shadowsocks 2022 and the rest of the original are
 included as they are.
 
+- **Lighter start, fewer wake-ups, less memory** (since `.15`).
+  `core.WithBuiltApps` (`core/built_apps.go`, opt-in per instance): an instance takes App settings already built
+  in the same process as they are, instead of encoding them and decoding them again; a caller that does not use it
+  builds as before. A closed subscriber leaves its pubsub service at once (`common/signal/pubsub/pubsub.go`)
+  instead of at a sweep every 30 seconds, and the VLESS and freedom outbounds (`proxy/vless/outbound/outbound.go`,
+  `proxy/freedom/freedom.go`) end a connection's idle timer when it returns, so no timer is left to wake an idle
+  device. A DNS lookup's flow (`proxy/dns/dns.go`) no longer starts an answers reader or takes a buffer it never
+  uses; a verified REALITY client connection (`transport/internet/reality/reality.go`) lets go of its handshake
+  state (key shares and both hellos; the fallback path keeps its connection as it is); the resolver
+  (`app/dns/dns.go`) keeps each domain rule's client as one number in a list, and the rule's text only when it has
+  one, instead of a struct and a pointer per rule.
 - **Faster Smart mode start, reconnects after a network change or sleep** (since `.14`).
   `geodata.SetFixedLists` (`common/geodata/fixed_lists.go`, opt-in per process): lists that are never reloaded
   are built once and shared (the China list was built four times), without the forced garbage collections at

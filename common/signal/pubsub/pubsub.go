@@ -3,16 +3,16 @@ package pubsub
 import (
 	"errors"
 	"sync"
-	"time"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/signal/done"
-	"github.com/xtls/xray-core/common/task"
 )
 
 type Subscriber struct {
 	buffer chan interface{}
 	done   *done.Instance
+	// service and name are where Close takes the subscriber off (Rantau)
+	service *Service
+	name    string
 }
 
 func (s *Subscriber) push(msg interface{}) {
@@ -26,8 +26,15 @@ func (s *Subscriber) Wait() <-chan interface{} {
 	return s.buffer
 }
 
+// Close ends the subscription and takes it off its service at once. The service used to keep closed subscribers
+// until a sweep every 30 s, which ran twice after each burst of DNS lookups for every resolver they used (the app
+// resolver's caches subscribe each lookup): isolated wake-ups of an otherwise idle VPN (Rantau, 2026-12-09).
 func (s *Subscriber) Close() error {
-	return s.done.Close()
+	err := s.done.Close()
+	if s.service != nil {
+		s.service.remove(s.name, s)
+	}
+	return err
 }
 
 func (s *Subscriber) IsClosed() bool {
@@ -36,22 +43,35 @@ func (s *Subscriber) IsClosed() bool {
 
 type Service struct {
 	sync.RWMutex
-	subs  map[string][]*Subscriber
-	ctask *task.Periodic
+	subs map[string][]*Subscriber
 }
 
 func NewService() *Service {
-	s := &Service{
+	return &Service{
 		subs: make(map[string][]*Subscriber),
 	}
-	s.ctask = &task.Periodic{
-		Execute:  s.Cleanup,
-		Interval: time.Second * 30,
-	}
-	return s
 }
 
-// Cleanup cleans up internal caches of subscribers.
+// remove takes sub off name's subscribers.
+func (s *Service) remove(name string, sub *Subscriber) {
+	s.Lock()
+	defer s.Unlock()
+	subs := s.subs[name]
+	for i, other := range subs {
+		if other == sub {
+			subs = append(subs[:i], subs[i+1:]...)
+			subs[len(subs):cap(subs)][0] = nil // no reference left behind in the array
+			break
+		}
+	}
+	if len(subs) == 0 {
+		delete(s.subs, name)
+	} else {
+		s.subs[name] = subs
+	}
+}
+
+// Cleanup cleans up internal caches of subscribers: closed ones, which Close now takes off itself.
 // Visible for testing only.
 func (s *Service) Cleanup() error {
 	s.Lock()
@@ -83,13 +103,14 @@ func (s *Service) Cleanup() error {
 
 func (s *Service) Subscribe(name string) *Subscriber {
 	sub := &Subscriber{
-		buffer: make(chan interface{}, 16),
-		done:   done.New(),
+		buffer:  make(chan interface{}, 16),
+		done:    done.New(),
+		service: s,
+		name:    name,
 	}
 	s.Lock()
 	s.subs[name] = append(s.subs[name], sub)
 	s.Unlock()
-	common.Must(s.ctask.Start())
 	return sub
 }
 

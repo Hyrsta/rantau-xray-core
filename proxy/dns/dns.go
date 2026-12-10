@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -16,7 +17,6 @@ import (
 	dns_proto "github.com/xtls/xray-core/common/protocol/dns"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/policy"
@@ -226,6 +226,42 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	timer := signal.CancelAfterInactivity(ctx, terminate, h.timeout)
 	defer timer.SetTimeout(0)
 
+	response := func() error {
+		defer timer.SetTimeout(0)
+		if !conn.waitDialed() {
+			return nil
+		}
+		for {
+			b, err := connReader.ReadMessage()
+			if err == io.EOF {
+				return nil
+			}
+
+			if err != nil {
+				return err
+			}
+
+			timer.Update()
+
+			if err := writer.WriteMessage(b); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Answers come only on the connection to dest, dialed for the first query sent on (Direct, the resolver's own
+	// link), so their reader starts with that query. A flow whose queries are all answered here (every lookup
+	// hijacked, as an app's lookups through a TUN are) never dials: its answers' reader waited out the flow's whole
+	// life, 30 s and more after its answer, in a goroutine of its own holding an 8 KB buffer (Rantau, 2026-12-10).
+	answers := make(chan error, 1)
+	var answering atomic.Bool
+	sendOn := func(b *buf.Buffer) error {
+		if answering.CompareAndSwap(false, true) {
+			go func() { answers <- response() }()
+		}
+		return connWriter.WriteMessage(b)
+	}
+
 	request := func() error {
 		defer timer.SetTimeout(0)
 		for {
@@ -240,7 +276,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			timer.Update()
 
 			if h.isOwnLink(ctx) {
-				if err := connWriter.WriteMessage(b); err != nil {
+				if err := sendOn(b); err != nil {
 					return err
 				}
 				continue
@@ -274,7 +310,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					go h.handleIPQuery(id, qType, domain, writer, timer)
 				}
 			case RuleAction_Direct:
-				if err := connWriter.WriteMessage(b); err != nil {
+				if err := sendOn(b); err != nil {
 					return err
 				}
 			default:
@@ -283,28 +319,23 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		}
 	}
 
-	response := func() error {
-		defer timer.SetTimeout(0)
-		for {
-			b, err := connReader.ReadMessage()
-			if err == io.EOF {
-				return nil
-			}
-
-			if err != nil {
-				return err
-			}
-
-			timer.Update()
-
-			if err := writer.WriteMessage(b); err != nil {
-				return err
-			}
+	// As task.Run(ctx, request, response) with the answers' reader only once started: the first error or the end
+	// of the context ends the flow, else the end of both.
+	requests := make(chan error, 1)
+	go func() { requests <- request() }()
+	for requested, answered := false, false; !requested || (answering.Load() && !answered); {
+		var err error
+		select {
+		case err = <-requests:
+			requested = true
+		case err = <-answers:
+			answered = true
+		case <-ctx.Done():
+			err = ctx.Err()
 		}
-	}
-
-	if err := task.Run(ctx, request, response); err != nil {
-		return errors.New("connection ends").Base(err)
+		if err != nil {
+			return errors.New("connection ends").Base(err)
+		}
 	}
 
 	return nil
@@ -496,6 +527,20 @@ func (c *outboundConn) Read(b []byte) (int, error) {
 	}
 	c.access.Unlock()
 	return c.conn.Read(b)
+}
+
+// waitDialed waits until the connection is dialed (true) or closed first (false, as Read's io.EOF). After true,
+// Read reads the dialed connection at once.
+func (c *outboundConn) waitDialed() bool {
+	c.access.Lock()
+	if c.closed || c.conn != nil {
+		dialed := !c.closed
+		c.access.Unlock()
+		return dialed
+	}
+	c.access.Unlock()
+	_, open := <-c.connReady
+	return open
 }
 
 func (c *outboundConn) Close() error {

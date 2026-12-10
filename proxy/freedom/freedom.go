@@ -411,6 +411,8 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			newCancel()
 		}
 	}, plcy.Timeouts.ConnectionIdle)
+	// Ends with the connection (Rantau, 2026-12-09), as the VLESS outbound's: no wake a second after it closed.
+	defer timer.SetTimeout(0)
 
 	requestDone := func() error {
 		defer timer.SetTimeout(plcy.Timeouts.DownlinkOnly)

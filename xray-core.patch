@@ -225,25 +225,77 @@
 +}
 --- a/app/dns/dns.go
 +++ b/app/dns/dns.go
-@@ -105,7 +105,7 @@
+@@ -29,17 +29,33 @@
+ 	clients                []*Client
+ 	ctx                    context.Context
+ 	domainMatcher          geodata.DomainMatcher
+-	matcherInfos           []*DomainMatcherInfo
++	matcherInfos           domainMatcherInfos
+ 	checkSystem            bool
+ 	script                 *scriptEngine
+ }
+ 
+-// DomainMatcherInfo contains information attached to index returned by Server.domainMatcher.
+-type DomainMatcherInfo struct {
+-	clientIdx  uint16
+-	domainRule string
++// domainMatcherInfos is what each index Server.domainMatcher returns names: its client, and its rule's text for the
++// debug log, kept only when the rules have one (ruleText). Rantau, 2026-12-10: before, a struct and a pointer to it for
++// each rule; the engine's China list in two resolvers made that 0.4 MB of a running core's 1.4 MB.
++type domainMatcherInfos struct {
++	clients []uint16
++	rules   []string
+ }
+ 
++func (m *domainMatcherInfos) add(clientIdx int, rule *geodata.DomainRule) {
++	m.clients = append(m.clients, uint16(clientIdx))
++	if !geodata.FixedLists() { // with fixed lists no rule has a text
++		m.rules = append(m.rules, ruleText(rule))
++	}
++}
++
++func (m *domainMatcherInfos) rule(index uint32) string {
++	if int(index) < len(m.rules) {
++		return m.rules[index]
++	}
++	return ""
++}
++
+ // New creates a new DNS server with given configuration.
+ func New(ctx context.Context, config *Config) (*DNS, error) {
+ 	var clientIP net.IP
+@@ -93,7 +109,7 @@
+ 	}
+ 
+ 	clients := make([]*Client, 0, len(config.NameServer))
+-	matcherInfos := make([]*DomainMatcherInfo, 0)
++	var matcherInfos domainMatcherInfos
+ 	effectiveRules := make([]*geodata.DomainRule, 0)
+ 
+ 	for _, ns := range config.NameServer {
+@@ -103,19 +119,13 @@
+ 			if isLocalNameServer {
+ 				effectiveRules = append(effectiveRules, localTLDsAndDotlessDomainsRules...)
  				for _, rule := range localTLDsAndDotlessDomainsRules {
- 					matcherInfos = append(matcherInfos, &DomainMatcherInfo{
- 						clientIdx:  uint16(clientIdx),
+-					matcherInfos = append(matcherInfos, &DomainMatcherInfo{
+-						clientIdx:  uint16(clientIdx),
 -						domainRule: rule.String(),
-+						domainRule: ruleText(rule),
- 					})
+-					})
++					matcherInfos.add(clientIdx, rule)
  				}
  			}
-@@ -114,7 +114,7 @@
+ 
+ 			effectiveRules = append(effectiveRules, ns.Domain...)
  			for _, rule := range ns.Domain {
- 				matcherInfos = append(matcherInfos, &DomainMatcherInfo{
- 					clientIdx:  uint16(clientIdx),
+-				matcherInfos = append(matcherInfos, &DomainMatcherInfo{
+-					clientIdx:  uint16(clientIdx),
 -					domainRule: rule.String(),
-+					domainRule: ruleText(rule),
- 				})
+-				})
++				matcherInfos.add(clientIdx, rule)
  			}
  		}
-@@ -212,7 +212,27 @@
+ 
+@@ -212,9 +222,29 @@
  	if s.script != nil {
  		s.script.close()
  	}
@@ -253,8 +305,8 @@
 +		common.Close(client.server)
 +	}
  	return nil
-+}
-+
+ }
+ 
 +// networkChanger is a name server that keeps a connection open between lookups.
 +type networkChanger interface{ networkChanged() }
 +
@@ -268,10 +320,33 @@
 +			server.networkChanged()
 +		}
 +	}
- }
- 
++}
++
  // IsOwnLink implements proxy.dns.ownLinkVerifier
-@@ -369,6 +389,15 @@
+ func (s *DNS) IsOwnLink(ctx context.Context) bool {
+ 	inbound := session.InboundFromContext(ctx)
+@@ -320,14 +350,14 @@
+ 			return matchSlice[i] < matchSlice[j]
+ 		})
+ 		for _, match := range matchSlice {
+-			info := s.matcherInfos[match]
+-			client := s.clients[info.clientIdx]
+-			domainRule := info.domainRule
+-			domainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, info.clientIdx))
+-			if clientUsed[info.clientIdx] {
++			clientIdx := s.matcherInfos.clients[match]
++			client := s.clients[clientIdx]
++			domainRule := s.matcherInfos.rule(match)
++			domainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, clientIdx))
++			if clientUsed[clientIdx] {
+ 				continue
+ 			}
+-			clientUsed[info.clientIdx] = true
++			clientUsed[clientIdx] = true
+ 			clients = append(clients, client)
+ 			clientNames = append(clientNames, client.Name())
+ 			hasMatch = true
+@@ -369,6 +399,15 @@
  	return clients
  }
  
@@ -287,7 +362,7 @@
  func logDecision(ctx context.Context, domain string, domainRules []string, clientNames []string) {
  	if len(domainRules) > 0 {
  		errors.LogDebug(ctx, "domain ", domain, " matches following rules: ", domainRules)
-@@ -383,15 +412,28 @@
+@@ -383,15 +422,28 @@
  		return dns.ErrEmptyResponse
  	}
  
@@ -318,7 +393,7 @@
  	}
  	if go_errors.Is(noRNF, dns.ErrEmptyResponse) {
  		return dns.ErrEmptyResponse
-@@ -425,58 +467,70 @@
+@@ -425,58 +477,70 @@
  	return nil, 0, mergeQueryErrors(domain, errs)
  }
  
@@ -1048,7 +1123,7 @@
 +}
 --- /dev/null
 +++ b/app/dns/rule_text_test.go
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,47 @@
 +package dns
 +
 +import (
@@ -1071,6 +1146,29 @@
 +	t.Cleanup(func() { geodata.SetFixedLists(false) })
 +	if text := ruleText(rules[0]); text != "" {
 +		t.Fatalf("fixed lists rule text %q", text)
++	}
++}
++
++// Each rule's client is one number, and its text is kept only when rules have one (Rantau, 2026-12-10).
++// TestPrioritizedDomain, TestLocalDomain and TestMultiMatchPrioritizedDomain pick clients through it.
++func TestDomainMatcherInfos(t *testing.T) {
++	rules, err := geodata.ParseDomainRules([]string{"domain:example.com", "domain:example.org"}, geodata.Domain_Domain)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var upstream domainMatcherInfos
++	upstream.add(0, rules[0])
++	upstream.add(3, rules[1])
++	if upstream.clients[0] != 0 || upstream.clients[1] != 3 || !strings.Contains(upstream.rule(1), "example.org") {
++		t.Fatalf("upstream %v %q", upstream.clients, upstream.rules)
++	}
++	geodata.SetFixedLists(true)
++	t.Cleanup(func() { geodata.SetFixedLists(false) })
++	var fixed domainMatcherInfos
++	fixed.add(0, rules[0])
++	fixed.add(3, rules[1])
++	if fixed.clients[0] != 0 || fixed.clients[1] != 3 || fixed.rule(1) != "" || fixed.rules != nil {
++		t.Fatalf("fixed lists %v %q", fixed.clients, fixed.rules)
 +	}
 +}
 --- a/app/dns/script.go
@@ -1854,6 +1952,324 @@
 +		t.Fatal("health marker detached request cancellation")
 +	}
 +}
+--- /dev/null
++++ b/common/signal/pubsub/close_test.go
+@@ -0,0 +1,47 @@
++package pubsub
++
++import "testing"
++
++// A closed subscriber leaves its service at once (Rantau, 2026-12-09): there is no sweep every 30 s to wake an
++// idle process after each burst of DNS lookups, and nothing is kept for a closed one.
++func TestCloseTakesTheSubscriberOff(t *testing.T) {
++	s := NewService()
++	a, b, other := s.Subscribe("name"), s.Subscribe("name"), s.Subscribe("other")
++	a.Close()
++	if got := len(s.subs["name"]); got != 1 {
++		t.Fatalf("%d subscribers to name after one of two closed", got)
++	}
++	s.Publish("name", 1)
++	if v := <-b.Wait(); v != 1 {
++		t.Fatalf("the one left got %v", v)
++	}
++	select {
++	case v := <-a.Wait():
++		t.Fatalf("the closed one got %v", v)
++	default:
++	}
++	b.Close()
++	b.Close() // twice is fine
++	if _, ok := s.subs["name"]; ok {
++		t.Fatal("name still listed with no subscribers")
++	}
++	s.Publish("other", 2)
++	if v := <-other.Wait(); v != 2 {
++		t.Fatalf("other got %v", v)
++	}
++	other.Close()
++	if len(s.subs) != 0 {
++		t.Fatalf("%d names left", len(s.subs))
++	}
++}
++
++func TestCloseInAnyOrderKeepsTheRest(t *testing.T) {
++	s := NewService()
++	subs := []*Subscriber{s.Subscribe("n"), s.Subscribe("n"), s.Subscribe("n"), s.Subscribe("n")}
++	for _, i := range []int{2, 0, 3} {
++		subs[i].Close()
++	}
++	if got := s.subs["n"]; len(got) != 1 || got[0] != subs[1] {
++		t.Fatalf("left %v, want only the second", got)
++	}
++}
+--- a/common/signal/pubsub/pubsub.go
++++ b/common/signal/pubsub/pubsub.go
+@@ -3,16 +3,16 @@
+ import (
+ 	"errors"
+ 	"sync"
+-	"time"
+ 
+-	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/signal/done"
+-	"github.com/xtls/xray-core/common/task"
+ )
+ 
+ type Subscriber struct {
+ 	buffer chan interface{}
+ 	done   *done.Instance
++	// service and name are where Close takes the subscriber off (Rantau)
++	service *Service
++	name    string
+ }
+ 
+ func (s *Subscriber) push(msg interface{}) {
+@@ -26,8 +26,15 @@
+ 	return s.buffer
+ }
+ 
++// Close ends the subscription and takes it off its service at once. The service used to keep closed subscribers
++// until a sweep every 30 s, which ran twice after each burst of DNS lookups for every resolver they used (the app
++// resolver's caches subscribe each lookup): isolated wake-ups of an otherwise idle VPN (Rantau, 2026-12-09).
+ func (s *Subscriber) Close() error {
+-	return s.done.Close()
++	err := s.done.Close()
++	if s.service != nil {
++		s.service.remove(s.name, s)
++	}
++	return err
+ }
+ 
+ func (s *Subscriber) IsClosed() bool {
+@@ -36,22 +43,35 @@
+ 
+ type Service struct {
+ 	sync.RWMutex
+-	subs  map[string][]*Subscriber
+-	ctask *task.Periodic
++	subs map[string][]*Subscriber
+ }
+ 
+ func NewService() *Service {
+-	s := &Service{
++	return &Service{
+ 		subs: make(map[string][]*Subscriber),
+ 	}
+-	s.ctask = &task.Periodic{
+-		Execute:  s.Cleanup,
+-		Interval: time.Second * 30,
++}
++
++// remove takes sub off name's subscribers.
++func (s *Service) remove(name string, sub *Subscriber) {
++	s.Lock()
++	defer s.Unlock()
++	subs := s.subs[name]
++	for i, other := range subs {
++		if other == sub {
++			subs = append(subs[:i], subs[i+1:]...)
++			subs[len(subs):cap(subs)][0] = nil // no reference left behind in the array
++			break
++		}
+ 	}
+-	return s
++	if len(subs) == 0 {
++		delete(s.subs, name)
++	} else {
++		s.subs[name] = subs
++	}
+ }
+ 
+-// Cleanup cleans up internal caches of subscribers.
++// Cleanup cleans up internal caches of subscribers: closed ones, which Close now takes off itself.
+ // Visible for testing only.
+ func (s *Service) Cleanup() error {
+ 	s.Lock()
+@@ -83,13 +103,14 @@
+ 
+ func (s *Service) Subscribe(name string) *Subscriber {
+ 	sub := &Subscriber{
+-		buffer: make(chan interface{}, 16),
+-		done:   done.New(),
++		buffer:  make(chan interface{}, 16),
++		done:    done.New(),
++		service: s,
++		name:    name,
+ 	}
+ 	s.Lock()
+ 	s.subs[name] = append(s.subs[name], sub)
+ 	s.Unlock()
+-	common.Must(s.ctask.Start())
+ 	return sub
+ }
+ 
+--- /dev/null
++++ b/core/built_apps.go
+@@ -0,0 +1,58 @@
++package core
++
++import (
++	"context"
++	"sync"
++
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/serial"
++	"google.golang.org/protobuf/proto"
++)
++
++// builtAppsKey carries the App settings a caller built in this process, see WithBuiltApps.
++type builtAppsKey struct{}
++
++type builtApps struct {
++	mu   sync.Mutex
++	apps map[*serial.TypedMessage]proto.Message
++}
++
++// WithBuiltApps hands NewWithContext App settings already built in this process: for an entry of config.App
++// found in apps, the instance takes the message given here as it is, instead of decoding the entry's Value
++// (which may be empty). A configuration built in code would otherwise be encoded into each TypedMessage and
++// decoded again at once: for a configuration that writes thousands of routing and resolver rules (sites and
++// address blocks) into itself, that round trip was most of the time and memory of building the instance.
++//
++// The messages become the instance's: the caller must not change them afterwards, and must not give the same
++// message to two instances. Entries are taken once, and the instance lets go of the map when its App settings
++// are built, so nothing is kept for the instance's lifetime. Other entries, inbounds and outbounds are decoded
++// as before.
++func WithBuiltApps(ctx context.Context, apps map[*serial.TypedMessage]proto.Message) context.Context {
++	return context.WithValue(ctx, builtAppsKey{}, &builtApps{apps: apps})
++}
++
++// appSettings is an App entry's message: the one built in this process (WithBuiltApps), else the decoded entry.
++func appSettings(ctx context.Context, entry *serial.TypedMessage) (proto.Message, error) {
++	if built, ok := ctx.Value(builtAppsKey{}).(*builtApps); ok {
++		built.mu.Lock()
++		message, found := built.apps[entry]
++		delete(built.apps, entry)
++		built.mu.Unlock()
++		if found {
++			if message == nil || serial.GetMessageType(message) != entry.Type {
++				return nil, errors.New("built App settings of another type than ", entry.Type)
++			}
++			return message, nil
++		}
++	}
++	return entry.GetInstance()
++}
++
++// releaseBuiltApps drops what is left of the built App settings (WithBuiltApps), once the App settings are built.
++func releaseBuiltApps(ctx context.Context) {
++	if built, ok := ctx.Value(builtAppsKey{}).(*builtApps); ok {
++		built.mu.Lock()
++		built.apps = nil
++		built.mu.Unlock()
++	}
++}
+--- /dev/null
++++ b/core/built_apps_test.go
+@@ -0,0 +1,89 @@
++package core_test
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/app/dispatcher"
++	"github.com/xtls/xray-core/app/policy"
++	"github.com/xtls/xray-core/app/proxyman"
++	"github.com/xtls/xray-core/common/serial"
++	. "github.com/xtls/xray-core/core"
++	featurepolicy "github.com/xtls/xray-core/features/policy"
++	"google.golang.org/protobuf/proto"
++)
++
++func idleOf(t *testing.T, instance *Instance) time.Duration {
++	t.Helper()
++	return instance.GetFeature(featurepolicy.ManagerType()).(featurepolicy.Manager).ForLevel(7).Timeouts.ConnectionIdle
++}
++
++func levelSeven(seconds uint32) *policy.Config {
++	return &policy.Config{Level: map[uint32]*policy.Policy{7: {
++		Timeout: &policy.Policy_Timeout{ConnectionIdle: &policy.Second{Value: seconds}},
++	}}}
++}
++
++// An App entry given as built is made from that message, not from its (here empty) Value; the others are decoded.
++func TestBuiltAppsAreTakenAsGiven(t *testing.T) {
++	entry := &serial.TypedMessage{Type: serial.GetMessageType(&policy.Config{})}
++	apps := map[*serial.TypedMessage]proto.Message{entry: levelSeven(42)}
++	config := &Config{App: []*serial.TypedMessage{
++		serial.ToTypedMessage(&dispatcher.Config{}),
++		serial.ToTypedMessage(&proxyman.OutboundConfig{}),
++		entry,
++		serial.ToTypedMessage(&proxyman.InboundConfig{}),
++	}}
++	instance, err := NewWithContext(WithBuiltApps(context.Background(), apps), config)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer instance.Close()
++	if got := idleOf(t, instance); got != 42*time.Second {
++		t.Fatalf("level 7 idle %v, want the built 42s", got)
++	}
++	if len(apps) != 0 {
++		t.Fatalf("%d built App settings left in the map after the instance took them", len(apps))
++	}
++
++	// The same configuration without them decodes the entry, which is empty: Xray's default.
++	instance, err = New(config)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer instance.Close()
++	if got := idleOf(t, instance); got == 42*time.Second {
++		t.Fatal("an entry not given as built was not decoded")
++	}
++
++	// An entry given with a message of another type than it names is refused.
++	wrong := &serial.TypedMessage{Type: serial.GetMessageType(&dispatcher.Config{})}
++	_, err = NewWithContext(WithBuiltApps(context.Background(), map[*serial.TypedMessage]proto.Message{wrong: levelSeven(1)}),
++		&Config{App: []*serial.TypedMessage{wrong}})
++	if err == nil {
++		t.Fatal("built App settings of another type were taken")
++	}
++}
++
++// Decoding gives each instance its own messages; built ones are the caller's, taken once: an entry that two
++// configurations share is built for the first instance only and decoded for the second.
++func TestBuiltAppsAreTakenOnce(t *testing.T) {
++	entry := serial.ToTypedMessage(levelSeven(5))
++	ctx := WithBuiltApps(context.Background(), map[*serial.TypedMessage]proto.Message{entry: levelSeven(42)})
++	config := &Config{App: []*serial.TypedMessage{serial.ToTypedMessage(&dispatcher.Config{}),
++		serial.ToTypedMessage(&proxyman.OutboundConfig{}), entry, serial.ToTypedMessage(&proxyman.InboundConfig{})}}
++	first, err := NewWithContext(ctx, config)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer first.Close()
++	second, err := NewWithContext(ctx, config)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer second.Close()
++	if a, b := idleOf(t, first), idleOf(t, second); a != 42*time.Second || b != 5*time.Second {
++		t.Fatalf("idle %v and %v, want the built 42s, then the decoded 5s", a, b)
++	}
++}
+--- a/core/xray.go
++++ b/core/xray.go
+@@ -195,8 +195,9 @@
+ 	server.ctx = context.WithValue(server.ctx, "cone",
+ 		platform.NewEnvFlag(platform.UseCone).GetValue(func() string { return "" }) != "true")
+ 
+-	for _, appSettings := range config.App {
+-		settings, err := appSettings.GetInstance()
++	defer releaseBuiltApps(server.ctx)
++	for _, entry := range config.App {
++		settings, err := appSettings(server.ctx, entry)
+ 		if err != nil {
+ 			return true, err
+ 		}
 --- a/proxy/blackhole/blackhole.go
 +++ b/proxy/blackhole/blackhole.go
 @@ -5,6 +5,7 @@
@@ -1984,6 +2400,303 @@
 +		t.Fatal("a blocked UDP flow opened after the close kept waiting")
 +	}
 +}
+--- a/proxy/dns/dns.go
++++ b/proxy/dns/dns.go
+@@ -6,6 +6,7 @@
+ 	"io"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+@@ -16,7 +17,6 @@
+ 	dns_proto "github.com/xtls/xray-core/common/protocol/dns"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/common/signal"
+-	"github.com/xtls/xray-core/common/task"
+ 	"github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/features/dns"
+ 	"github.com/xtls/xray-core/features/policy"
+@@ -225,7 +225,43 @@
+ 	}
+ 	timer := signal.CancelAfterInactivity(ctx, terminate, h.timeout)
+ 	defer timer.SetTimeout(0)
++
++	response := func() error {
++		defer timer.SetTimeout(0)
++		if !conn.waitDialed() {
++			return nil
++		}
++		for {
++			b, err := connReader.ReadMessage()
++			if err == io.EOF {
++				return nil
++			}
++
++			if err != nil {
++				return err
++			}
++
++			timer.Update()
++
++			if err := writer.WriteMessage(b); err != nil {
++				return err
++			}
++		}
++	}
+ 
++	// Answers come only on the connection to dest, dialed for the first query sent on (Direct, the resolver's own
++	// link), so their reader starts with that query. A flow whose queries are all answered here (every lookup
++	// hijacked, as an app's lookups through a TUN are) never dials: its answers' reader waited out the flow's whole
++	// life, 30 s and more after its answer, in a goroutine of its own holding an 8 KB buffer (Rantau, 2026-12-10).
++	answers := make(chan error, 1)
++	var answering atomic.Bool
++	sendOn := func(b *buf.Buffer) error {
++		if answering.CompareAndSwap(false, true) {
++			go func() { answers <- response() }()
++		}
++		return connWriter.WriteMessage(b)
++	}
++
+ 	request := func() error {
+ 		defer timer.SetTimeout(0)
+ 		for {
+@@ -240,7 +276,7 @@
+ 			timer.Update()
+ 
+ 			if h.isOwnLink(ctx) {
+-				if err := connWriter.WriteMessage(b); err != nil {
++				if err := sendOn(b); err != nil {
+ 					return err
+ 				}
+ 				continue
+@@ -274,7 +310,7 @@
+ 					go h.handleIPQuery(id, qType, domain, writer, timer)
+ 				}
+ 			case RuleAction_Direct:
+-				if err := connWriter.WriteMessage(b); err != nil {
++				if err := sendOn(b); err != nil {
+ 					return err
+ 				}
+ 			default:
+@@ -283,30 +319,25 @@
+ 		}
+ 	}
+ 
+-	response := func() error {
+-		defer timer.SetTimeout(0)
+-		for {
+-			b, err := connReader.ReadMessage()
+-			if err == io.EOF {
+-				return nil
+-			}
+-
+-			if err != nil {
+-				return err
+-			}
+-
+-			timer.Update()
+-
+-			if err := writer.WriteMessage(b); err != nil {
+-				return err
+-			}
++	// As task.Run(ctx, request, response) with the answers' reader only once started: the first error or the end
++	// of the context ends the flow, else the end of both.
++	requests := make(chan error, 1)
++	go func() { requests <- request() }()
++	for requested, answered := false, false; !requested || (answering.Load() && !answered); {
++		var err error
++		select {
++		case err = <-requests:
++			requested = true
++		case err = <-answers:
++			answered = true
++		case <-ctx.Done():
++			err = ctx.Err()
+ 		}
++		if err != nil {
++			return errors.New("connection ends").Base(err)
++		}
+ 	}
+ 
+-	if err := task.Run(ctx, request, response); err != nil {
+-		return errors.New("connection ends").Base(err)
+-	}
+-
+ 	return nil
+ }
+ 
+@@ -498,6 +529,20 @@
+ 	return c.conn.Read(b)
+ }
+ 
++// waitDialed waits until the connection is dialed (true) or closed first (false, as Read's io.EOF). After true,
++// Read reads the dialed connection at once.
++func (c *outboundConn) waitDialed() bool {
++	c.access.Lock()
++	if c.closed || c.conn != nil {
++		dialed := !c.closed
++		c.access.Unlock()
++		return dialed
++	}
++	c.access.Unlock()
++	_, open := <-c.connReady
++	return open
++}
++
+ func (c *outboundConn) Close() error {
+ 	c.access.Lock()
+ 	c.closed = true
+--- /dev/null
++++ b/proxy/dns/wait_dialed_test.go
+@@ -0,0 +1,146 @@
++package dns
++
++import (
++	"context"
++	gonet "net"
++	"runtime/pprof"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/internet/stat"
++	"github.com/xtls/xray-core/transport/pipe"
++	"golang.org/x/net/dns/dnsmessage"
++)
++
++// countingDialer counts its dials and fails them: a flow answered here must not dial.
++type countingDialer struct{ dials atomic.Int32 }
++
++func (d *countingDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {
++	d.dials.Add(1)
++	return nil, context.Canceled
++}
++func (*countingDialer) DestIpAddress() net.IP                                 { return nil }
++func (*countingDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
++
++// answers passes on what Process writes back to the app.
++type answers chan buf.MultiBuffer
++
++func (a answers) WriteMultiBuffer(mb buf.MultiBuffer) error { a <- mb; return nil }
++
++// A flow whose queries are all answered here never dials, and nothing of it waits to read the connection it never
++// has (Rantau, 2026-12-10): before, a goroutine of its own read the answers there, with an 8 KB buffer taken at
++// once, until the flow ended, for each of a phone's lookups.
++func TestAFlowAnsweredHereReadsNoConnection(t *testing.T) {
++	h := &Handler{timeout: time.Minute, rules: []*DNSRule{{action: RuleAction_Return, rCode: dnsmessage.RCodeRefused}}}
++	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++		Target: net.UDPDestination(net.ParseAddress("172.19.0.1"), 53),
++	}})
++	in, toProcess := pipe.New()
++	back := make(answers, 1)
++	dialer := new(countingDialer)
++	done := make(chan error, 1)
++	// The flow's goroutines carry a label of their own, which tells them from other tests' in this process.
++	pprof.Do(ctx, pprof.Labels("flow", t.Name()), func(ctx context.Context) {
++		go func() { done <- h.Process(ctx, &transport.Link{Reader: in, Writer: back}, dialer) }()
++	})
++
++	query := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 7, RecursionDesired: true})
++	_ = query.StartQuestions()
++	_ = query.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("example.com."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET})
++	raw, _ := query.Finish()
++	if err := toProcess.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(raw)}); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case mb := <-back:
++		var answer dnsmessage.Message
++		if err := answer.Unpack(mb[0].Bytes()); err != nil || answer.ID != 7 || answer.RCode != dnsmessage.RCodeRefused {
++			t.Fatalf("answer %+v, %v", answer.Header, err)
++		}
++		buf.ReleaseMulti(mb)
++	case <-time.After(5 * time.Second):
++		t.Fatal("no answer")
++	}
++
++	time.Sleep(50 * time.Millisecond) // the flow waits for its next query
++	var goroutines strings.Builder
++	_ = pprof.Lookup("goroutine").WriteTo(&goroutines, 1)
++	flow := 0
++	for _, g := range strings.Split(goroutines.String(), "\n\n") {
++		if !strings.Contains(g, `"flow":"`+t.Name()+`"`) || !strings.Contains(g, "proxy/dns.(*Handler).Process") {
++			continue // another test's, or the logger the flow's first line started
++		}
++		count, _ := strconv.Atoi(strings.Fields(g)[0])
++		flow += count
++		if strings.Contains(g, "outboundConn).waitDialed") || strings.Contains(g, "outboundConn).Read") ||
++			strings.Contains(g, "common/buf.readOneUDP") {
++			t.Errorf("a goroutine waits for answers on the connection the flow never dialed:\n%s", g)
++		}
++	}
++	if flow != 2 { // Process, and the reader of the app's queries
++		t.Errorf("%d goroutines in the flow, want 2:\n%s", flow, goroutines.String())
++	}
++	if n := dialer.dials.Load(); n != 0 {
++		t.Errorf("%d dials", n)
++	}
++
++	toProcess.Close()
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("Process did not end with its flow")
++	}
++}
++
++func TestWaitDialed(t *testing.T) {
++	dialed := func() *outboundConn {
++		return &outboundConn{connReady: make(chan struct{}, 1), dialer: func() (stat.Connection, error) {
++			near, far := gonet.Pipe()
++			go func() {
++				defer far.Close()
++				_, _ = far.Read(make([]byte, 16))
++				_, _ = far.Write([]byte("answer"))
++			}()
++			return near, nil
++		}}
++	}
++
++	c := dialed()
++	waited := make(chan bool, 1)
++	go func() { waited <- c.waitDialed() }()
++	time.Sleep(20 * time.Millisecond)
++	if _, err := c.Write([]byte("query")); err != nil { // dials
++		t.Fatal(err)
++	}
++	if !<-waited {
++		t.Fatal("not dialed after a dial")
++	}
++	got := make([]byte, 6)
++	if n, err := c.Read(got); err != nil || string(got[:n]) != "answer" {
++		t.Fatalf("read %q, %v", got[:n], err)
++	}
++	c.Close()
++	if c.waitDialed() {
++		t.Fatal("dialed after Close")
++	}
++
++	c = dialed()
++	go func() { waited <- c.waitDialed() }()
++	time.Sleep(20 * time.Millisecond)
++	c.Close()
++	select {
++	case ok := <-waited:
++		if ok {
++			t.Fatal("dialed, closed before a dial")
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("Close did not end the wait")
++	}
++}
 --- a/proxy/freedom/freedom.go
 +++ b/proxy/freedom/freedom.go
 @@ -23,6 +23,7 @@
@@ -1994,10 +2707,11 @@
  	"github.com/xtls/xray-core/features/policy"
  	"github.com/xtls/xray-core/features/stats"
  	"github.com/xtls/xray-core/proxy"
-@@ -62,6 +63,14 @@
+@@ -61,6 +62,14 @@
+ 			return h.Init(config.(*Config), pm)
  		}); err != nil {
  			return nil, err
- 		}
++		}
 +		if home := mainlandSitesFrom(ctx); home != nil {
 +			if err := core.RequireFeatures(ctx, func(resolver dns.Client) error {
 +				h.home, h.homeResolver = home, resolver
@@ -2005,10 +2719,9 @@
 +			}); err != nil {
 +				return nil, err
 +			}
-+		}
+ 		}
  		return h, nil
  	}))
- 
 @@ -98,6 +107,9 @@
  	finalRules      []*FinalRule
  	resolveStrategy internet.DomainStrategy
@@ -2034,7 +2747,16 @@
  	input := link.Reader
  	output := link.Writer
  
-@@ -409,6 +429,9 @@
+@@ -391,6 +411,8 @@
+ 			newCancel()
+ 		}
+ 	}, plcy.Timeouts.ConnectionIdle)
++	// Ends with the connection (Rantau, 2026-12-09), as the VLESS outbound's: no wake a second after it closed.
++	defer timer.SetTimeout(0)
+ 
+ 	requestDone := func() error {
+ 		defer timer.SetTimeout(plcy.Timeouts.DownlinkOnly)
+@@ -409,6 +431,9 @@
  			}
  		} else {
  			writer = NewPacketWriter(conn, h, defaultRule, UDPOverride, destination, outGateway)
@@ -2044,7 +2766,7 @@
  			if h.config.Noises != nil {
  				errors.LogDebug(ctx, "NOISE", h.config.Noises)
  				writer = &NoisePacketWriter{
-@@ -443,7 +466,9 @@
+@@ -443,7 +468,9 @@
  		if destination.Network == net.Network_TCP {
  			reader = buf.NewReader(conn)
  		} else {
@@ -2055,6 +2777,112 @@
  		}
  		if err := buf.Copy(reader, output, buf.UpdateActivity(timer)); err != nil {
  			return errors.New("failed to process response").Base(err)
+--- /dev/null
++++ b/proxy/freedom/idle_timer_test.go
+@@ -0,0 +1,103 @@
++package freedom
++
++import (
++	"context"
++	"io"
++	gonet "net"
++	"runtime/metrics"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/features/policy"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// quickPolicy is Xray's default session policy with one side's end timing out after 100 ms, not 1 s.
++type quickPolicy struct{}
++
++func (quickPolicy) Type() interface{} { return policy.ManagerType() }
++func (quickPolicy) Start() error      { return nil }
++func (quickPolicy) Close() error      { return nil }
++func (quickPolicy) ForSystem() policy.System {
++	return policy.System{}
++}
++func (quickPolicy) ForLevel(uint32) policy.Session {
++	p := policy.SessionDefault()
++	p.Timeouts.UplinkOnly, p.Timeouts.DownlinkOnly = 100*time.Millisecond, 100*time.Millisecond
++	return p
++}
++
++// pipeDialer connects every dial to a far end that answers "pong" and closes once it has read the request.
++type pipeDialer struct{}
++
++func (pipeDialer) Dial(ctx context.Context, _ net.Destination) (stat.Connection, error) {
++	near, far := gonet.Pipe()
++	go func() {
++		defer far.Close()
++		_, _ = io.ReadFull(far, make([]byte, 4))
++		_, _ = far.Write([]byte("pong"))
++	}()
++	return near, nil
++}
++func (pipeDialer) DestIpAddress() net.IP                                 { return nil }
++func (pipeDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
++
++func goroutinesCreated() uint64 {
++	sample := []metrics.Sample{{Name: "/sched/goroutines-created:goroutines"}}
++	metrics.Read(sample)
++	return sample[0].Value.Uint64()
++}
++
++// A connection's idle timer ends with it (Rantau, 2026-12-09): before, it fired once more after Process had
++// returned, a timeout's length after the connection closed, to end what had already ended. Each firing is a new
++// goroutine, so none may be made after Process returns.
++func TestTheIdleTimerEndsWithTheConnection(t *testing.T) {
++	h := &Handler{config: &Config{}, policyManager: quickPolicy{}}
++	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++		Target: net.TCPDestination(net.ParseAddress("198.51.100.10"), 80),
++	}})
++	request := buf.MultiBuffer{buf.FromBytes([]byte("ping"))}
++	reader := &onceReader{mb: request}
++	var answer collect
++	if err := h.Process(ctx, &transport.Link{Reader: reader, Writer: &answer}, pipeDialer{}); err != nil {
++		t.Fatal(err)
++	}
++	if got := answer.String(); got != "pong" {
++		t.Fatalf("answer %q", got)
++	}
++	time.Sleep(20 * time.Millisecond) // the far end's goroutine ends
++	before := goroutinesCreated()
++	time.Sleep(500 * time.Millisecond) // five times the 100 ms an ended side waits
++	if made := goroutinesCreated() - before; made != 0 {
++		t.Fatalf("%d goroutines made after the connection ended: its idle timer still fired", made)
++	}
++}
++
++// onceReader gives mb, then the end.
++type onceReader struct{ mb buf.MultiBuffer }
++
++func (r *onceReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	if r.mb == nil {
++		return nil, io.EOF
++	}
++	mb := r.mb
++	r.mb = nil
++	return mb, nil
++}
++
++// collect keeps what is written to it.
++type collect struct{ data []byte }
++
++func (c *collect) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	for _, b := range mb {
++		c.data = append(c.data, b.Bytes()...)
++	}
++	buf.ReleaseMulti(mb)
++	return nil
++}
++func (c *collect) Close() error   { return nil }
++func (c *collect) String() string { return string(c.data) }
 --- /dev/null
 +++ b/proxy/freedom/mainland_sites.go
 @@ -0,0 +1,98 @@
@@ -3860,6 +4688,126 @@
 +		t.Fatal("a removed observer was still called")
 +	}
 +}
+--- /dev/null
++++ b/proxy/vless/outbound/idle_timer_test.go
+@@ -0,0 +1,117 @@
++package outbound
++
++import (
++	"bytes"
++	"context"
++	"io"
++	gonet "net"
++	"runtime/metrics"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/common/uuid"
++	"github.com/xtls/xray-core/features/policy"
++	"github.com/xtls/xray-core/proxy/vless"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// quickPolicy is Xray's default session policy with one side's end timing out after 100 ms, not 1 s.
++type quickPolicy struct{}
++
++func (quickPolicy) Type() interface{}        { return policy.ManagerType() }
++func (quickPolicy) Start() error             { return nil }
++func (quickPolicy) Close() error             { return nil }
++func (quickPolicy) ForSystem() policy.System { return policy.System{} }
++func (quickPolicy) ForLevel(uint32) policy.Session {
++	p := policy.SessionDefault()
++	p.Timeouts.UplinkOnly, p.Timeouts.DownlinkOnly = 100*time.Millisecond, 100*time.Millisecond
++	return p
++}
++
++// pipeServer connects every dial to a far end that reads the request up to its "ping" and answers a VLESS
++// response with "pong".
++type pipeServer struct{}
++
++func (pipeServer) Dial(context.Context, xnet.Destination) (stat.Connection, error) {
++	near, far := gonet.Pipe()
++	go func() {
++		defer far.Close()
++		var got []byte
++		chunk := make([]byte, 512)
++		for !bytes.HasSuffix(got, []byte("ping")) {
++			n, err := far.Read(chunk)
++			if err != nil {
++				return
++			}
++			got = append(got, chunk[:n]...)
++		}
++		_, _ = far.Write([]byte{0, 0, 'p', 'o', 'n', 'g'}) // version 0, no addons, the answer
++	}()
++	return near, nil
++}
++func (pipeServer) DestIpAddress() xnet.IP                                { return nil }
++func (pipeServer) SetOutboundGateway(context.Context, *session.Outbound) {}
++
++func goroutinesCreated() uint64 {
++	sample := []metrics.Sample{{Name: "/sched/goroutines-created:goroutines"}}
++	metrics.Read(sample)
++	return sample[0].Value.Uint64()
++}
++
++// A connection's idle timer ends with it (Rantau, 2026-12-09): before, it fired once more after Process had
++// returned, a timeout's length after the connection closed, to end what had already ended. Each firing is a new
++// goroutine, so none may be made after Process returns.
++func TestTheIdleTimerEndsWithTheConnection(t *testing.T) {
++	id := uuid.New()
++	h := &Handler{policyManager: quickPolicy{}, server: &protocol.ServerSpec{
++		Destination: xnet.TCPDestination(xnet.ParseAddress("198.51.100.1"), 443),
++		User:        &protocol.MemoryUser{Account: &vless.MemoryAccount{ID: protocol.NewID(id)}},
++	}}
++	defer h.Close()
++	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++		Target: xnet.TCPDestination(xnet.ParseAddress("198.51.100.10"), 80),
++	}})
++	reader := &onceReader{mb: buf.MultiBuffer{buf.FromBytes([]byte("ping"))}}
++	var answer collect
++	if err := h.Process(ctx, &transport.Link{Reader: reader, Writer: &answer}, pipeServer{}); err != nil {
++		t.Fatal(err)
++	}
++	if got := string(answer.data); got != "pong" {
++		t.Fatalf("answer %q", got)
++	}
++	time.Sleep(20 * time.Millisecond) // the far end's goroutines end
++	before := goroutinesCreated()
++	time.Sleep(500 * time.Millisecond) // five times the 100 ms an ended side waits
++	if made := goroutinesCreated() - before; made != 0 {
++		t.Fatalf("%d goroutines made after the connection ended: its idle timer still fired", made)
++	}
++}
++
++// onceReader gives mb, then the end.
++type onceReader struct{ mb buf.MultiBuffer }
++
++func (r *onceReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	if r.mb == nil {
++		return nil, io.EOF
++	}
++	mb := r.mb
++	r.mb = nil
++	return mb, nil
++}
++
++// collect keeps what is written to it.
++type collect struct{ data []byte }
++
++func (c *collect) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	for _, b := range mb {
++		c.data = append(c.data, b.Bytes()...)
++	}
++	buf.ReleaseMulti(mb)
++	return nil
++}
++func (c *collect) Close() error { return nil }
 --- a/proxy/vless/outbound/outbound.go
 +++ b/proxy/vless/outbound/outbound.go
 @@ -15,7 +15,6 @@
@@ -3977,16 +4925,25 @@
  	errors.LogInfo(ctx, "tunneling request to ", target, " via ", rec.Destination.NetAddr())
  
  	if h.encryption != nil {
-@@ -474,4 +456,9 @@
+@@ -296,6 +278,9 @@
+ 			newCancel()
+ 		}
+ 	}, sessionPolicy.Timeouts.ConnectionIdle)
++	// The connection's idle timer ends with it, as in proxy/dns: left running, it woke the process once more a
++	// second after every connection had closed, only to end what had already ended (Rantau, 2026-12-09).
++	defer timer.SetTimeout(0)
  
+ 	clientReader := link.Reader // .(*pipe.Reader)
+ 	clientWriter := link.Writer // .(*pipe.Writer)
+@@ -475,3 +460,8 @@
  func (r *Reverse) Close() error {
  	return r.monitorTask.Close()
-+}
+ }
 +
 +// Special domain destinations use a different VLESS command, not UDP.
 +func isMuxTarget(target net.Destination) bool {
 +	return target.Address.Family().IsDomain() && (target.Address.Domain() == "v1.mux.cool" || target.Address.Domain() == "v1.rvs.cool")
- }
++}
 --- /dev/null
 +++ b/proxy/vless/outbound/preconnect.go
 @@ -0,0 +1,353 @@
@@ -5423,6 +6380,149 @@
 +	}
 +}
 --- /dev/null
++++ b/transport/internet/reality/handshake_state_test.go
+@@ -0,0 +1,140 @@
++package reality
++
++import (
++	"context"
++	"crypto/ecdh"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"io"
++	"math/big"
++	"net"
++	"testing"
++	"time"
++
++	goreality "github.com/xtls/reality"
++	xnet "github.com/xtls/xray-core/common/net"
++)
++
++// A verified connection keeps nothing of its handshake (Rantau, 2026-12-10): its key shares' private keys, a 9 KB
++// ML-KEM key among them, and both hellos stayed with it for its whole life. It still carries data both ways after.
++func TestAVerifiedConnectionDropsItsHandshakeState(t *testing.T) {
++	site := tlsSite(t, "www.example.com")
++	key, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	shortID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
++	server := (&Config{Dest: site, Type: "tcp", ServerNames: []string{"www.example.com"}, PrivateKey: key.Bytes(),
++		ShortIds: [][]byte{shortID}}).GetREALITYConfig()
++	l, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Close()
++	go func() {
++		for {
++			raw, err := l.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				conn, err := goreality.Server(context.Background(), raw, server)
++				if err != nil {
++					raw.Close()
++					return
++				}
++				defer conn.Close()
++				_, _ = io.Copy(conn, conn)
++			}()
++		}
++	}()
++	go goreality.DetectPostHandshakeRecordsLens(server) // as the TCP listener does
++	measuredSite(site + " www.example.com 2")           // Chrome's fingerprint asks for h2
++
++	raw, err := net.Dial("tcp", l.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	client := &Config{Fingerprint: "chrome", ServerName: "www.example.com", PublicKey: key.PublicKey().Bytes(), ShortId: shortID}
++	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
++	defer cancel()
++	conn, err := UClient(raw, client, ctx, xnet.TCPDestination(xnet.LocalHostIP, 443))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	u := conn.(*UConn)
++	if !u.Verified {
++		t.Fatal("not verified")
++	}
++	state := u.HandshakeState
++	if state.State13.KeyShareKeys != nil || state.Hello != nil || state.ServerHello != nil || state.MasterSecret != nil ||
++		state.State13.TrafficSecret != nil || state.State13.Transcript != nil {
++		t.Fatalf("the handshake's state is kept: keys %v, hello %v, server hello %v", state.State13.KeyShareKeys != nil,
++			state.Hello != nil, state.ServerHello != nil)
++	}
++	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
++	for _, message := range []string{"hello", string(make([]byte, 40000))} { // the second: several records
++		if _, err := conn.Write([]byte(message)); err != nil {
++			t.Fatal(err)
++		}
++		got := make([]byte, len(message))
++		if _, err := io.ReadFull(conn, got); err != nil || string(got) != message {
++			t.Fatalf("echo of %d bytes: %v", len(message), err)
++		}
++	}
++}
++
++// tlsSite is a TLS 1.3 site on this computer standing in for REALITY's target, at the returned address.
++func tlsSite(t *testing.T, name string) string {
++	t.Helper()
++	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
++	der, err := x509.CreateCertificate(rand.Reader, template, template, &priv.PublicKey, priv)
++	if err != nil {
++		t.Fatal(err)
++	}
++	l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{MinVersion: tls.VersionTLS13,
++		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { l.Close() })
++	go func() {
++		for {
++			conn, err := l.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer conn.Close()
++				if conn.(*tls.Conn).Handshake() != nil {
++					return
++				}
++				raw := conn.(*tls.Conn).NetConn()
++				_ = raw.(*net.TCPConn).CloseWrite()
++				_, _ = io.Copy(io.Discard, raw)
++			}()
++		}
++	}()
++	return l.Addr().String()
++}
++
++// measuredSite waits until REALITY has measured the records its target sends after a handshake, at most 10 s.
++func measuredSite(key string) {
++	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
++		if lens, ok := goreality.GlobalPostHandshakeRecordsLens.Load(key); ok {
++			if _, done := lens.([]int); done {
++				return
++			}
++		}
++	}
++}
+--- /dev/null
 +++ b/transport/internet/reality/preconnect_test.go
 @@ -0,0 +1,41 @@
 +package reality
@@ -5504,6 +6604,26 @@
  		errors.LogError(ctx, "REALITY: received real certificate (potential MITM or redirection)")
  		go func() {
  			client := &http.Client{
+@@ -297,9 +310,19 @@
+ 		time.Sleep(time.Duration(crypto.RandBetween(config.SpiderY[8], config.SpiderY[9])) * time.Millisecond) // return
+ 		return nil, errors.New("REALITY: processed invalid connection")
+ 	}
++	uConn.dropHandshakeState()
+ 	return uConn, nil
+ }
+ 
++// dropHandshakeState lets go of what only the handshake used (Rantau, 2026-12-10): its key shares' private keys (a
++// 9 KB ML-KEM-768 key with the Chrome fingerprint), both hello messages and the secrets kept beside them, which stayed
++// with the connection for its whole life, about a third of an idle connection's memory. A TLS 1.3 connection reads
++// none of them again: records, key updates and session tickets (disabled here) use the Conn's own state, and Vision
++// reaches the Conn itself. Only after a verified handshake; the camouflage path above keeps the connection as it is.
++func (c *UConn) dropHandshakeState() {
++	c.HandshakeState = utls.PubClientHandshakeState{C: c.HandshakeState.C}
++}
++
+ var (
+ 	href = regexp.MustCompile(`href="([/h].*?)"`)
+ 	dot  = []byte(".")
 --- a/transport/internet/sockopt_windows.go
 +++ b/transport/internet/sockopt_windows.go
 @@ -33,7 +33,8 @@

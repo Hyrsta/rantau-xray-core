@@ -195,8 +195,9 @@ func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
 	server.ctx = context.WithValue(server.ctx, "cone",
 		platform.NewEnvFlag(platform.UseCone).GetValue(func() string { return "" }) != "true")
 
-	for _, appSettings := range config.App {
-		settings, err := appSettings.GetInstance()
+	defer releaseBuiltApps(server.ctx)
+	for _, entry := range config.App {
+		settings, err := appSettings(server.ctx, entry)
 		if err != nil {
 			return true, err
 		}

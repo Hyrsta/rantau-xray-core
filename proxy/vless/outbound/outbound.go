@@ -278,6 +278,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	// The connection's idle timer ends with it, as in proxy/dns: left running, it woke the process once more a
+	// second after every connection had closed, only to end what had already ended (Rantau, 2026-12-09).
+	defer timer.SetTimeout(0)
 
 	clientReader := link.Reader // .(*pipe.Reader)
 	clientWriter := link.Writer // .(*pipe.Writer)
