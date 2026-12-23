@@ -42,6 +42,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet/reality"
 	splithttp "github.com/xtls/xray-core/transport/internet/splithttp"
 	transtcp "github.com/xtls/xray-core/transport/internet/tcp"
+	_ "github.com/xtls/xray-core/transport/internet/tcp/listen"
 	xtls "github.com/xtls/xray-core/transport/internet/tls"
 	"google.golang.org/protobuf/proto"
 )

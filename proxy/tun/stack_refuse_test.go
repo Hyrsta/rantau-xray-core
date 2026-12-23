@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,4 +148,199 @@ func TestFragmentedUDP443NotQuoted(t *testing.T) {
 		t.Fatal("reassembled datagram not handed over")
 	}
 	p.silent(100 * time.Millisecond)
+}
+
+// newBoundedStack is a stack with StackOptions.Refused and MaxFlows
+func newBoundedStack(t *testing.T, l *link, refused netip.AddrPort, maxFlows int, handle func(net.Conn, net.Destination)) {
+	t.Helper()
+	s, err := NewStack(context.Background(), StackOptions{Tun: l, MTU: testMTU, Refused: refused, MaxFlows: maxFlows}, connectionFunc(handle))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		s.Close()
+		l.Close()
+	})
+}
+
+// A client's connection to its server that comes into the TUN, as the route that kept it out is gone, is reset at once.
+// Taken, it would be carried over another connection to the server, which comes in as well. Other ports of the server
+// and other addresses are taken
+func TestTheServerItselfIsRefused(t *testing.T) {
+	conns := make(chan accepted, 4)
+	server := netip.MustParseAddrPort("203.0.113.7:443")
+	p, l := newPeer(t, "172.19.0.2:41001", server.String())
+	newBoundedStack(t, l, server, 0, accept(conns))
+	before := SelfRefusals()
+	p.send(p.seq, tcpSyn, nil, nil)
+	if s := p.receive(); s.flags&tcpRst == 0 || s.ack != p.seq+1 {
+		t.Fatal("the server's SYN answered with flags ", s.flags, ", not a reset")
+	}
+	select {
+	case a := <-conns:
+		t.Fatal("handed over to ", a.dest)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if n := SelfRefusals() - before; n != 1 {
+		t.Fatal("refusals counted: ", n)
+	}
+	for _, other := range []string{"203.0.113.7:80", "203.0.113.8:443"} {
+		p, l := newPeer(t, "172.19.0.2:41002", other)
+		newBoundedStack(t, l, server, 0, accept(conns))
+		p.connect(nil)
+		if a := take(t, conns); a.dest.NetAddr() != other {
+			t.Fatal(other, " handed over to ", a.dest)
+		}
+	}
+}
+
+// Whatever runs in circles through the TUN ends at MaxFlows: here every connection makes the next one, as in the loop
+// that Refused ends. A connection counts until its handler has returned, not only until the system has let it go
+func TestConnectionsEndAtMaxFlows(t *testing.T) {
+	const most = 8
+	l := newLink()
+	var peers sync.Map // by source port
+	var port atomic.Uint32
+	port.Store(42000)
+	open := func() {
+		n := uint16(port.Add(1))
+		p := &peer{t: t, l: l, sent: make(chan []byte, 16), src: netip.AddrPortFrom(netip.MustParseAddr("172.19.0.2"), n), dst: netip.MustParseAddrPort("198.51.100.10:443"), seq: 1000, window: 0xffff}
+		peers.Store(n, p)
+		p.send(p.seq, tcpSyn, nil, nil)
+	}
+	var running, highest, resets atomic.Int32
+	l.out = func(b []byte) {
+		packet, _ := parsePacket(b, 0)
+		to := binary.BigEndian.Uint16(packet.payload[2:])
+		v, _ := peers.Load(to)
+		p := v.(*peer)
+		if flags := packet.payload[13]; flags&tcpRst != 0 {
+			resets.Add(1)
+		} else if flags&tcpSyn != 0 {
+			p.ack = binary.BigEndian.Uint32(packet.payload[4:]) + 1
+			go p.send(p.seq+1, tcpAck, nil, nil)
+		}
+	}
+	release := make(chan struct{})
+	newBoundedStack(t, l, netip.AddrPort{}, most, func(net.Conn, net.Destination) {
+		if n := running.Add(1); n > highest.Load() {
+			highest.Store(n)
+		}
+		defer running.Add(-1)
+		open()
+		<-release
+	})
+	open()
+	for deadline := time.Now().Add(5 * time.Second); resets.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) || running.Load() > most {
+			t.Fatal(running.Load(), " connections at once, none refused, ", most, " allowed")
+		}
+	}
+	if highest.Load() != most {
+		t.Fatal(highest.Load(), " connections at once, not ", most)
+	}
+	close(release)
+	for deadline := time.Now().Add(5 * time.Second); running.Load() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("handlers left: ", running.Load())
+		}
+	}
+	// with room again a connection is taken again
+	before := port.Load()
+	open()
+	for deadline := time.Now().Add(5 * time.Second); port.Load() < before+2; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no connection taken after the others ended")
+		}
+	}
+}
+
+// At MaxFlows a new UDP flow takes the room of the one that has been silent longest, at once: programs that ask many
+// places (BitTorrent's DHT) shut out neither a lookup nor a call. Flows whose handler does not return are as many again
+// at most, and then a datagram for a new flow is dropped
+func TestTheMostSilentUDPFlowMakesRoom(t *testing.T) {
+	l := newLink()
+	l.out = func([]byte) {}
+	type opened struct {
+		port  net.Port
+		ended chan struct{}
+	}
+	flows := make(chan opened, 16)
+	release := make(chan struct{})
+	newBoundedStack(t, l, netip.AddrPort{}, 3, func(conn net.Conn, dest net.Destination) {
+		o := opened{dest.Port, make(chan struct{})}
+		flows <- o
+		for {
+			if _, err := conn.Read(make([]byte, 2048)); err != nil {
+				break
+			}
+		}
+		conn.Close()
+		close(o.ended)
+		<-release
+	})
+	open := func(port uint16) opened {
+		t.Helper()
+		l.in <- udpPacket(netip.MustParseAddrPort("172.19.0.2:43100"), netip.AddrPortFrom(netip.MustParseAddr("198.51.100.10"), port), []byte("x"))
+		select {
+		case o := <-flows:
+			if o.port != net.Port(port) {
+				t.Fatal("flow to port ", o.port, ", not ", port)
+			}
+			return o
+		case <-time.After(5 * time.Second):
+			t.Fatal("no flow to port ", port)
+			return opened{}
+		}
+	}
+	ended := func(o opened) {
+		t.Helper()
+		select {
+		case <-o.ended:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the flow to port ", o.port, " goes on")
+		}
+	}
+	first, second, third := open(3001), open(3002), open(3003)
+	l.in <- udpPacket(netip.MustParseAddrPort("172.19.0.2:43100"), netip.MustParseAddrPort("198.51.100.10:3001"), []byte("still in use"))
+	fourth := open(3004)
+	ended(second)
+	open(3005)
+	ended(third)
+	select {
+	case <-first.ended:
+		t.Fatal("a flow in use was ended before two silent ones")
+	default:
+	}
+	open(3006) // six handlers now, as none returns
+	ended(first)
+	// no more handlers, however often it is tried, and no flow is ended for one that is not taken
+	for port := uint16(3007); port < 3013; port++ {
+		l.in <- udpPacket(netip.MustParseAddrPort("172.19.0.2:43100"), netip.AddrPortFrom(netip.MustParseAddr("198.51.100.10"), port), []byte("x"))
+	}
+	select {
+	case o := <-flows:
+		t.Fatal("a seventh handler, for port ", o.port)
+	case <-fourth.ended:
+		t.Fatal("a flow was ended, and none taken for it")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		l.in <- udpPacket(netip.MustParseAddrPort("172.19.0.2:43100"), netip.MustParseAddrPort("198.51.100.10:3020"), []byte("x"))
+		select {
+		case o := <-flows:
+			if o.port != 3020 {
+				t.Fatal("flow to port ", o.port)
+			}
+			return
+		default:
+			if time.Now().After(deadline) {
+				t.Fatal("no flow after the others returned")
+			}
+		}
+	}
 }

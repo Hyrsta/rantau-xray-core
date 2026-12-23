@@ -33,6 +33,11 @@ type udpConnectionHandler struct {
 	// refusePacket tells the system that what src sent to dst was refused, quoting the headers of a datagram
 	// of the flow. Without it nothing is told
 	refusePacket func(quote []byte, src net.Destination, dst net.Destination) error
+	// maxFlows is StackOptions.MaxFlows, running how many flows handleConnection has, and opened how many there ever
+	// were: what each of them notes of it when a packet passes (udpConn.passed) tells which has been silent longest
+	maxFlows int
+	running  atomic.Int32
+	opened   atomic.Uint64
 }
 
 func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Destination), writePacket func(data []byte, src net.Destination, dst net.Destination) error) *udpConnectionHandler {
@@ -61,6 +66,7 @@ func (u *udpConnectionHandler) HandleRefusablePacket(src net.Destination, dst ne
 	u.RLock()
 	conn, found := u.udpConns[flow]
 	if found {
+		conn.used()
 		if !conn.queue.push(data) {
 			errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full")
 			data.Release()
@@ -78,6 +84,17 @@ func (u *udpConnectionHandler) HandleRefusablePacket(src net.Destination, dst ne
 		return
 	}
 	conn, found = u.udpConns[flow]
+	if !found && u.maxFlows > 0 {
+		// the handler of an ended flow needs a moment: as many again may be about to return, and no more. No flow is ended
+		// for one that is not taken
+		if int(u.running.Load()) >= 2*u.maxFlows {
+			data.Release()
+			return
+		}
+		if len(u.udpConns) >= u.maxFlows {
+			u.endSilent()
+		}
+	}
 	if !found {
 		conn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), src: src, dst: dst}
 		if quote != nil {
@@ -88,14 +105,33 @@ func (u *udpConnectionHandler) HandleRefusablePacket(src net.Destination, dst ne
 			udp443Attempts.Add(1)
 		}
 		u.udpConns[flow] = conn
+		conn.passed.Store(2 * u.opened.Add(1))
 
-		go u.handleConnection(conn, dst)
+		u.running.Add(1)
+		go func() {
+			defer u.running.Add(-1)
+			u.handleConnection(conn, dst)
+		}()
 	}
 
 	// queue the packet for the reader of the connection, or discard it
 	if !conn.queue.push(data) {
 		errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full 2")
 		data.Release()
+	}
+}
+
+// endSilent ends the flow without a packet for longest, to make room for another. u is locked
+func (u *udpConnectionHandler) endSilent() {
+	var silent *udpConn
+	for _, conn := range u.udpConns {
+		if silent == nil || conn.passed.Load() < silent.passed.Load() {
+			silent = conn
+		}
+	}
+	if silent != nil {
+		delete(u.udpConns, udpFlow{src: silent.src, dst: silent.dst})
+		silent.queue.close()
 	}
 }
 
@@ -134,7 +170,13 @@ type udpConn struct {
 	// quote is the IP and UDP headers of the first datagram, for RejectUDP; nil if the flow is not refused that way
 	quote      []byte
 	rejectOnce sync.Once
+	// passed is twice udpConnectionHandler.opened when the last packet passed, either way, and one more
+	// if that was after the first: the flow was used after the newest one was opened
+	passed atomic.Uint64
 }
+
+// used notes that a packet passes, cheaper than a look at the clock
+func (c *udpConn) used() { c.passed.Store(2*c.handler.opened.Load() + 1) }
 
 var udp443Attempts, rejectedUDP443 atomic.Int64
 
@@ -180,6 +222,7 @@ func (c *udpConn) Read(p []byte) (int, error) {
 }
 
 func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	c.used()
 	for i, b := range mb {
 		dst := c.dst
 		if b.UDP != nil {

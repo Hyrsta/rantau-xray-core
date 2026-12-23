@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	feature_dns "github.com/xtls/xray-core/features/dns"
 )
@@ -144,4 +145,91 @@ func TestRaceAllFailedKeepsTheLastAnswer(t *testing.T) {
 	if got := feature_dns.RCodeFromError(err); got != 3 {
 		t.Fatalf("rcode %d, want 3 (%v)", got, err)
 	}
+}
+
+// cachedRaceServer is a raceServer with a cache, as the engine's DoH and UDP name servers have.
+type cachedRaceServer struct {
+	raceServer
+	cache *CacheController
+}
+
+func (s *cachedRaceServer) QueryIP(ctx context.Context, domain string, option feature_dns.IPOption) ([]net.IP, uint32, error) {
+	return queryIP(ctx, s, domain, option)
+}
+func (s *cachedRaceServer) getCacheController() *CacheController { return s.cache }
+func (s *cachedRaceServer) sendQuery(context.Context, chan<- error, string, feature_dns.IPOption) {
+	s.asked.Add(1)
+}
+
+func cachedRace(name string, ips []net.IP, expire time.Time) *cachedRaceServer {
+	s := &cachedRaceServer{raceServer: raceServer{name: name}, cache: NewCacheController(name, false, true, 3600)}
+	if ips != nil {
+		s.cache.updateRecord(&dnsRequest{reqType: 1, domain: "a.example."}, &IPRecord{IP: ips, Expire: expire})
+	}
+	return s
+}
+
+// A member with a live cached answer answers the group without a race: no other member is asked, and no
+// goroutine is started for it (Rantau, 2026-12-11).
+func TestRaceAnswersFromALiveCacheWithoutRacing(t *testing.T) {
+	cold := cachedRace("cold", nil, time.Time{})
+	warm := cachedRace("warm", raceA, time.Now().Add(time.Minute))
+	server := raceDNS(raceClient(&cold.raceServer, 1), raceClient(&warm.raceServer, 1))
+	server.clients[0].server, server.clients[1].server = cold, warm
+	ips, ttl, err := server.parallelQuery("a.example", raceOption)
+	if err != nil || len(ips) != 1 || !ips[0].Equal(raceA[0]) || ttl < 50 {
+		t.Fatalf("got %v %d, %v", ips, ttl, err)
+	}
+	if cold.asked.Load() != 0 {
+		t.Error("the member without the answer was asked")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _, _, _ = server.parallelQuery("a.example", raceOption) }); allocs > 12 {
+		t.Errorf("%v allocations per cached lookup", allocs)
+	}
+}
+
+// A stale answer (serveStale) is not answered from the cache here: the members race as before, so the
+// stale answer still starts its background refresh.
+func TestRaceStaleCacheStillRaces(t *testing.T) {
+	a := cachedRace("a", raceA, time.Now().Add(-time.Minute))
+	b := cachedRace("b", raceA, time.Now().Add(-time.Minute))
+	server := raceDNS(raceClient(&a.raceServer, 1), raceClient(&b.raceServer, 1))
+	server.clients[0].server, server.clients[1].server = a, b
+	ips, ttl, err := server.parallelQuery("a.example", raceOption)
+	if err != nil || len(ips) != 1 || ttl != 1 {
+		t.Fatalf("got %v %d, %v", ips, ttl, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for a.asked.Load()+b.asked.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if a.asked.Load()+b.asked.Load() == 0 {
+		t.Error("no background refresh of the stale answer")
+	}
+}
+
+// The client's expectedIPs apply to a cached answer as to a fresh one: a cached answer they set aside races.
+func TestRaceCachedAnswerKeepsTheClientsFilter(t *testing.T) {
+	a := cachedRace("a", raceB, time.Now().Add(time.Minute))
+	b := cachedRace("b", nil, time.Time{})
+	b.raceServer.ips = raceA
+	server := raceDNS(raceClient(&a.raceServer, 1), raceClient(&b.raceServer, 1))
+	server.clients[0].server, server.clients[1].server = a, b
+	matcher, err := geodata.IPReg.BuildIPMatcher(mustIPRules(t, "1.2.3.0/24"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.clients[0].expectedIPs, server.clients[1].expectedIPs = matcher, matcher
+	if _, _, ok := server.clients[0].cachedIP("a.example", raceOption); ok {
+		t.Fatal("a cached answer outside expectedIPs was given")
+	}
+}
+
+func mustIPRules(t *testing.T, cidrs ...string) []*geodata.IPRule {
+	t.Helper()
+	rules, err := geodata.ParseIPRules(cidrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rules
 }

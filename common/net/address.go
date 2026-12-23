@@ -115,7 +115,8 @@ func IPAddress(ip []byte) Address {
 		}
 		return addr
 	default:
-		errors.LogError(context.Background(), "invalid IP format: ", ip)
+		// a copy, so that ip stays where it is: a caller's array is not moved to the heap for this line (Rantau)
+		errors.LogError(context.Background(), "invalid IP format: ", bytes.Clone(ip))
 		return nil
 	}
 }

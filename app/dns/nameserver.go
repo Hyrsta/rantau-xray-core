@@ -8,6 +8,7 @@ import (
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
@@ -83,7 +84,9 @@ func NewServer(ctx context.Context, dest net.Destination, dispatcher routing.Dis
 		dest.Network = net.Network_UDP
 	}
 	if dest.Network == net.Network_UDP { // UDP classic DNS mode
-		return NewClassicNameServer(dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP), nil
+		server := NewClassicNameServer(dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
+		server.asked = questionObserver(ctx)
+		return server, nil
 	}
 	return nil, errors.New("No available name server could be created from ", dest)
 }
@@ -192,10 +195,40 @@ func (c *Client) QueryIP(ctx context.Context, domain string, option dns.IPOption
 	if len(ips) == 0 {
 		return nil, 0, dns.ErrEmptyResponse
 	}
+	return c.filterIPs(domain, ips, ttl)
+}
 
+// cachedIP is QueryIP's answer when the server's cache holds a live (not stale) answer with addresses that
+// the client's filters keep; ok is false otherwise, and nothing is asked. Rantau, 2026-12-11: parallelQuery
+// answers from it before racing a group (raceGroup), as each racer's QueryIP would from the same cache.
+func (c *Client) cachedIP(domain string, option dns.IPOption) (ips []net.IP, ttl uint32, ok bool) {
+	if c.checkSystem {
+		return nil, 0, false
+	}
+	option.IPv4Enable = option.IPv4Enable && c.ipOption.IPv4Enable
+	option.IPv6Enable = option.IPv6Enable && c.ipOption.IPv6Enable
+	server, cached := c.server.(CachedNameserver)
+	if !cached || !option.IPv4Enable && !option.IPv6Enable {
+		return nil, 0, false
+	}
+	if ips, ttl, ok = cachedIPs(server, domain, option); !ok {
+		return nil, 0, false
+	}
+	if ips, ttl, err := c.filterIPs(domain, ips, ttl); err == nil {
+		return ips, ttl, true
+	}
+	return nil, 0, false
+}
+
+// filterIPs applies the client's expectedIPs and unexpectedIPs to a server's addresses.
+// Its debug lines are written only when the log takes them: their arguments cost 4 allocations a lookup (Rantau).
+func (c *Client) filterIPs(domain string, ips []net.IP, ttl uint32) ([]net.IP, uint32, error) {
+	debug := log.GetSeverity() >= log.Severity_Debug
 	if c.expectedIPs != nil && !c.actPrior {
 		ips, _ = c.expectedIPs.FilterIPs(ips)
-		errors.LogDebug(context.Background(), "domain ", domain, " expectedIPs ", ips, " matched at server ", c.Name())
+		if debug {
+			errors.LogDebug(context.Background(), "domain ", domain, " expectedIPs ", ips, " matched at server ", c.Name())
+		}
 		if len(ips) == 0 {
 			return nil, 0, dns.ErrEmptyResponse
 		}
@@ -203,7 +236,9 @@ func (c *Client) QueryIP(ctx context.Context, domain string, option dns.IPOption
 
 	if c.unexpectedIPs != nil && !c.actUnprior {
 		_, ips = c.unexpectedIPs.FilterIPs(ips)
-		errors.LogDebug(context.Background(), "domain ", domain, " unexpectedIPs ", ips, " matched at server ", c.Name())
+		if debug {
+			errors.LogDebug(context.Background(), "domain ", domain, " unexpectedIPs ", ips, " matched at server ", c.Name())
+		}
 		if len(ips) == 0 {
 			return nil, 0, dns.ErrEmptyResponse
 		}
@@ -213,7 +248,9 @@ func (c *Client) QueryIP(ctx context.Context, domain string, option dns.IPOption
 		ipsNew, _ := c.expectedIPs.FilterIPs(ips)
 		if len(ipsNew) > 0 {
 			ips = ipsNew
-			errors.LogDebug(context.Background(), "domain ", domain, " priorIPs ", ips, " matched at server ", c.Name())
+			if debug {
+				errors.LogDebug(context.Background(), "domain ", domain, " priorIPs ", ips, " matched at server ", c.Name())
+			}
 		}
 	}
 
@@ -221,7 +258,9 @@ func (c *Client) QueryIP(ctx context.Context, domain string, option dns.IPOption
 		_, ipsNew := c.unexpectedIPs.FilterIPs(ips)
 		if len(ipsNew) > 0 {
 			ips = ipsNew
-			errors.LogDebug(context.Background(), "domain ", domain, " unpriorIPs ", ips, " matched at server ", c.Name())
+			if debug {
+				errors.LogDebug(context.Background(), "domain ", domain, " unpriorIPs ", ips, " matched at server ", c.Name())
+			}
 		}
 	}
 

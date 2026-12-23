@@ -12,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
@@ -37,9 +38,20 @@ type DNS struct {
 // domainMatcherInfos is what each index Server.domainMatcher returns names: its client, and its rule's text for the
 // debug log, kept only when the rules have one (ruleText). Rantau, 2026-12-10: before, a struct and a pointer to it for
 // each rule; the engine's China list in two resolvers made that 0.4 MB of a running core's 1.4 MB.
+//
+// twins[i] are the clients after client i given the very same rules (one slice), next to it: the matcher holds those
+// rules once and a match names client i, then its twins, the order separate copies gave (Rantau, 2026-12-11: the
+// engine gives the China list to both AliDNS addresses, and the matcher held it twice).
 type domainMatcherInfos struct {
 	clients []uint16
 	rules   []string
+	twins   map[uint16][]uint16
+}
+
+// sameRules reports whether a and b are one slice (not equal contents: comparing thousands of rules is the cost
+// being saved).
+func sameRules(a, b []*geodata.DomainRule) bool {
+	return len(a) > 0 && len(a) == len(b) && &a[0] == &b[0]
 }
 
 func (m *domainMatcherInfos) add(clientIdx int, rule *geodata.DomainRule) {
@@ -111,10 +123,25 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 	clients := make([]*Client, 0, len(config.NameServer))
 	var matcherInfos domainMatcherInfos
 	effectiveRules := make([]*geodata.DomainRule, 0)
+	// The last client whose rules were added alone (not after the local TLDs), and its first twin's owner.
+	lastIdx, lastOwner := -1, -1
+	var lastRules []*geodata.DomainRule
 
 	for _, ns := range config.NameServer {
 		clientIdx := len(clients)
 		updateRules := func(isLocalNameServer bool) {
+			if !isLocalNameServer && lastIdx == clientIdx-1 && sameRules(ns.Domain, lastRules) {
+				if matcherInfos.twins == nil {
+					matcherInfos.twins = map[uint16][]uint16{}
+				}
+				matcherInfos.twins[uint16(lastOwner)] = append(matcherInfos.twins[uint16(lastOwner)], uint16(clientIdx))
+				lastIdx = clientIdx
+				return
+			}
+			lastIdx, lastOwner, lastRules = -1, -1, nil
+			if !isLocalNameServer && len(ns.Domain) > 0 {
+				lastIdx, lastOwner, lastRules = clientIdx, clientIdx, ns.Domain
+			}
 			// Prioritize local domains with specific TLDs or those without any dot for the local DNS
 			if isLocalNameServer {
 				effectiveRules = append(effectiveRules, localTLDsAndDotlessDomainsRules...)
@@ -339,8 +366,10 @@ func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, er
 func (s *DNS) sortClients(domain string) []*Client {
 	clients := make([]*Client, 0, len(s.clients))
 	clientUsed := make([]bool, len(s.clients))
-	clientNames := make([]string, 0, len(s.clients))
-	domainRules := []string{}
+	// The rule texts and client names only feed debug lines: built only when the log takes them (Rantau,
+	// 2026-12-11; before, a Sprintf per matched rule and the names at every lookup, at the engine's warning level).
+	debug := log.GetSeverity() >= log.Severity_Debug
+	var clientNames, domainRules []string
 
 	// Priority domain matching
 	hasMatch := false
@@ -350,20 +379,30 @@ func (s *DNS) sortClients(domain string) []*Client {
 			return matchSlice[i] < matchSlice[j]
 		})
 		for _, match := range matchSlice {
-			clientIdx := s.matcherInfos.clients[match]
-			client := s.clients[clientIdx]
-			domainRule := s.matcherInfos.rule(match)
-			domainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, clientIdx))
-			if clientUsed[clientIdx] {
-				continue
-			}
-			clientUsed[clientIdx] = true
-			clients = append(clients, client)
-			clientNames = append(clientNames, client.Name())
-			hasMatch = true
-			if client.finalQuery {
-				logDecision(s.ctx, domain, domainRules, clientNames)
-				return clients
+			owner := s.matcherInfos.clients[match]
+			twins := s.matcherInfos.twins[owner]
+			for t := -1; t < len(twins); t++ {
+				clientIdx := owner
+				if t >= 0 {
+					clientIdx = twins[t]
+				}
+				client := s.clients[clientIdx]
+				if debug {
+					domainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", s.matcherInfos.rule(match), clientIdx))
+				}
+				if clientUsed[clientIdx] {
+					continue
+				}
+				clientUsed[clientIdx] = true
+				clients = append(clients, client)
+				if debug {
+					clientNames = append(clientNames, client.Name())
+				}
+				hasMatch = true
+				if client.finalQuery {
+					logDecision(s.ctx, domain, domainRules, clientNames)
+					return clients
+				}
 			}
 		}
 	}
@@ -376,7 +415,9 @@ func (s *DNS) sortClients(domain string) []*Client {
 			}
 			clientUsed[idx] = true
 			clients = append(clients, client)
-			clientNames = append(clientNames, client.Name())
+			if debug {
+				clientNames = append(clientNames, client.Name())
+			}
 			if client.finalQuery {
 				logDecision(s.ctx, domain, domainRules, clientNames)
 				return clients
@@ -389,8 +430,7 @@ func (s *DNS) sortClients(domain string) []*Client {
 	if len(clients) == 0 {
 		if len(s.clients) > 0 {
 			clients = append(clients, s.clients[0])
-			clientNames = append(clientNames, s.clients[0].Name())
-			errors.LogWarning(s.ctx, "domain ", domain, " will use the first DNS: ", clientNames)
+			errors.LogWarning(s.ctx, "domain ", domain, " will use the first DNS: ", []string{s.clients[0].Name()})
 		} else {
 			errors.LogError(s.ctx, "no DNS clients available for domain ", domain, " and no default clients configured")
 		}
@@ -409,6 +449,9 @@ func ruleText(rule *geodata.DomainRule) string {
 }
 
 func logDecision(ctx context.Context, domain string, domainRules []string, clientNames []string) {
+	if log.GetSeverity() < log.Severity_Debug {
+		return
+	}
 	if len(domainRules) > 0 {
 		errors.LogDebug(ctx, "domain ", domain, " matches following rules: ", domainRules)
 	}
@@ -523,6 +566,14 @@ func (s *DNS) raceGroup(domain string, option dns.IPOption, members []*Client) (
 		}
 		failed(client, err)
 		return nil, 0, errs
+	}
+	// A member whose cache holds a live answer gives it at once, as its racer would: the race would start a
+	// goroutine and a timer for each member, for an answer already here (Rantau, 2026-12-11). Stale answers,
+	// misses and cached failures race as before. FakeDNS keeps no cache, so it never answers here.
+	for _, client := range members {
+		if ips, ttl, ok := client.cachedIP(domain, option); ok {
+			return ips, ttl, nil
+		}
 	}
 	results := asyncQueryAll(domain, option, members, s.ctx)
 	for range members {

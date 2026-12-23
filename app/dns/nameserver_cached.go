@@ -32,7 +32,8 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
 					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheHit, Elapsed: 0, Error: err})
 					return ips, uint32(ttl), err
 				}
-				if cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
+				// only addresses: a failure past its lifetime is asked again, or it would last an hour longer (Rantau, 2026-12-23)
+				if err == nil && cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
 					errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)
 					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Elapsed: 0, Error: err})
 					go pull(ctx, s, fqdn, option)
@@ -45,6 +46,23 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
 	}
 
 	return fetch(ctx, s, fqdn, option)
+}
+
+// cachedIPs is queryIP's answer from the cache alone: a live answer with addresses (ok), else nothing.
+func cachedIPs(s CachedNameserver, domain string, option dns.IPOption) ([]net.IP, uint32, bool) {
+	cache := s.getCacheController()
+	if cache.disableCache {
+		return nil, 0, false
+	}
+	rec := cache.findRecords(Fqdn(domain))
+	if rec == nil {
+		return nil, 0, false
+	}
+	ips, ttl, err := merge(option, rec.A, rec.AAAA)
+	if err != nil || ttl <= 0 || len(ips) == 0 {
+		return nil, 0, false
+	}
+	return ips, uint32(ttl), true
 }
 
 func pull(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) {

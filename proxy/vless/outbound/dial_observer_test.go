@@ -63,8 +63,10 @@ func TestDialObserverSeesEveryServerDialOnce(t *testing.T) {
 	}
 	process(true)
 	process(false)
-	eventually(t, func() bool { return count(seen{reserve: true}) == 2 })
-	if count(seen{health: true}) != 1 || count(seen{}) != 1 || int(d.fresh.Load()+d.reserve.Load()) != 4 {
+	// Three dials for a request and two spares. The request may have gone on with a spare before its own dial ended, or
+	// found one ready and left the third dial to the reserve (preconnectPool.Dial): wait for all three.
+	eventually(t, func() bool { return count(seen{reserve: true})+count(seen{}) == 3 })
+	if count(seen{health: true}) != 1 || int(d.fresh.Load()+d.reserve.Load()) != 4 {
 		t.Fatalf("observed %v for fresh=%d reserve=%d", dials, d.fresh.Load(), d.reserve.Load())
 	}
 

@@ -120,3 +120,108 @@ func TestPreconnectSparesExpireByTheWallClock(t *testing.T) {
 		t.Fatal("the stale spare was not closed")
 	}
 }
+
+// Prefill starts what a request would and no more; a full, failing or closed reserve dials nothing.
+func TestPreconnectPrefillDialsUpToTheLimitWithoutDemand(t *testing.T) {
+	var calls atomic.Int32
+	var fail atomic.Bool
+	p := newPreconnectPool(2, func(context.Context) (stat.Connection, error) {
+		calls.Add(1)
+		if fail.Load() {
+			return nil, errors.New("offline")
+		}
+		return &trackedConn{}, nil
+	})
+	p.Prefill()
+	eventually(t, func() bool { return readyCount(p) == 2 })
+	p.Prefill()
+	if calls.Load() != 2 || !p.lastDemand.IsZero() {
+		t.Fatalf("%d dials, demand at %v", calls.Load(), p.lastDemand)
+	}
+	fail.Store(true)
+	DropPreconnects()
+	p.Prefill()
+	eventually(t, func() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.failures == 2 && p.inFlight == 0 })
+	p.Prefill() // inside the cooldown
+	p.Close()
+	p.Prefill()
+	if calls.Load() != 4 {
+		t.Fatalf("%d dials", calls.Load())
+	}
+}
+
+// Dials still waiting on the old path end with it and do not hold back the new path's.
+func TestPreconnectDropFreesTheOldPathsDials(t *testing.T) {
+	var stuck atomic.Bool
+	stuck.Store(true)
+	var ended atomic.Int32
+	limit := make(chan struct{})
+	p := newPreconnectPool(2, func(ctx context.Context) (stat.Connection, error) {
+		if stuck.Load() {
+			select {
+			case <-ctx.Done():
+				t.Error("the drop broke off a dial")
+			case <-limit:
+			}
+			ended.Add(1)
+			return nil, context.DeadlineExceeded
+		}
+		return &trackedConn{}, nil
+	})
+	defer p.Close()
+	p.Take()
+	p.Take()
+	p.mu.Lock()
+	waiting := p.inFlight
+	p.mu.Unlock()
+	if waiting != 2 {
+		t.Fatalf("%d dials under way", waiting)
+	}
+	time.Sleep(20 * time.Millisecond) // both inside the old path's dial
+	stuck.Store(false)
+	DropPreconnects()
+	p.Take()
+	eventually(t, func() bool { return readyCount(p) == 2 })
+	if ended.Load() != 0 {
+		t.Fatal("the reserve waited for the old path's dials")
+	}
+	close(limit)
+	eventually(t, func() bool { return ended.Load() == 2 })
+	time.Sleep(20 * time.Millisecond)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.inFlight != 0 || p.failures != 0 {
+		t.Fatalf("in flight %d, failures %d", p.inFlight, p.failures)
+	}
+}
+
+// An unlock after the device slept: the reserve may still hold spares from before the sleep, whose timers stopped with
+// the clock. Prefill closes them and dials new ones.
+func TestPrefillReplacesSparesFromBeforeASleep(t *testing.T) {
+	d := make(raceDials, 16)
+	p := newPreconnectPool(2, d.dial(false))
+	defer p.Close()
+	p.Prefill()
+	old := []*raceDial{d.next(t, false), d.next(t, false)}
+	for _, r := range old {
+		r.done <- nil
+	}
+	wantCounts(t, p, 2, 0, 0)
+	p.Prefill()
+	wantCounts(t, p, 2, 0, 0) // a full reserve is left alone
+	p.mu.Lock()
+	for _, spare := range p.ready {
+		spare.expires = time.Now().Add(-time.Second).Round(0) // its wall time has passed
+	}
+	p.mu.Unlock()
+	p.Prefill()
+	wantCounts(t, p, 0, 2, 0)
+	for _, r := range old {
+		if r.conn.closed.Load() != 1 {
+			t.Fatal("an old spare is still open")
+		}
+	}
+	d.next(t, false).done <- nil
+	d.next(t, false).done <- nil
+	wantCounts(t, p, 2, 0, 0)
+}

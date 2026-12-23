@@ -30,5 +30,6 @@ func (h *Handler) dialServer(ctx context.Context, dialer internet.Dialer) (stat.
 	if observe := dialObserver.Load(); observe != nil {
 		(*observe)(ctx, err)
 	}
+	watchLargeTransfers(conn)
 	return conn, err
 }

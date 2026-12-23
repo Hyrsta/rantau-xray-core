@@ -46,6 +46,12 @@ type StackOptions struct {
 	// RefuseIPv6 answers every IPv6 TCP and UDP packet that would open a connection with a refusal at once:
 	// a reset, or port unreachable. Programs then use IPv4 instead of waiting for a way that does not exist
 	RefuseIPv6 bool
+	// Refused, if set, is where nobody behind the tun is let: a TCP connection to it is answered with a reset at once
+	Refused netip.AddrPort
+	// MaxFlows is how many TCP connections, and how many UDP flows, the handler has at once at most, if it is not 0.
+	// One more TCP connection is answered with a reset; one more UDP flow ends the one that has been
+	// silent longest, and at most as many again are on their way out
+	MaxFlows int
 }
 
 // flow is what the packets of one connection have in common, src is the side of the system
@@ -71,6 +77,11 @@ type stack struct {
 	stamps bool
 	// refuseIPv6 is StackOptions.RefuseIPv6
 	refuseIPv6 bool
+	// refused and maxFlows are StackOptions.Refused and MaxFlows. flows is how many TCP connections of the other side
+	// there are, from their SYN until they are gone and the handler has returned
+	refused  netip.AddrPort
+	maxFlows int
+	flows    atomic.Int32
 	// handle is given every new connection that the other side opens. Without it those are refused
 	handle func(conn net.Conn, destination net.Destination)
 	udp    *udpConnectionHandler
@@ -109,7 +120,7 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 		conns:     make(map[flow]*tcpConn),
 		sockets:   make(map[netip.AddrPort]*udpSocket),
 	}
-	s.refuseIPv6 = options.RefuseIPv6
+	s.refuseIPv6, s.refused, s.maxFlows = options.RefuseIPv6, options.Refused, options.MaxFlows
 	if t, ok := options.Tun.(segmenter); ok && t.Segments() {
 		s.segmenter = t
 		s.window = tcpLargeWindow
@@ -124,6 +135,7 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 		s.handle = handler.HandleConnection
 		s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)
 		s.udp.refusePacket = s.refuseUDP
+		s.udp.maxFlows = options.MaxFlows
 	}
 	return s, nil
 }
@@ -337,7 +349,11 @@ func (s *stack) handleTCP(p packet) {
 	if c != nil && c.input(seg) {
 		return
 	}
-	if seg.flags&(tcpSyn|tcpAck|tcpRst) != tcpSyn || s.handle == nil || s.refuseIPv6 && p.dst.Is6() {
+	if seg.flags&(tcpSyn|tcpAck|tcpRst) != tcpSyn || s.handle == nil || s.refuseIPv6 && p.dst.Is6() ||
+		f.dst == s.refused || s.maxFlows > 0 && int(s.flows.Load()) >= s.maxFlows {
+		if seg.flags&(tcpSyn|tcpAck|tcpRst) == tcpSyn && f.dst == s.refused {
+			selfRefusals.Add(1)
+		}
 		if seg.flags&tcpRst == 0 {
 			s.refuse(f, seg)
 		}
@@ -348,6 +364,7 @@ func (s *stack) handleTCP(p packet) {
 		return
 	}
 	c = newTCPConn(s, f)
+	c.counted = true
 	c.synchronize(seg)
 	s.mu.Lock()
 	if s.closed {
@@ -357,10 +374,17 @@ func (s *stack) handleTCP(p packet) {
 	s.conns[f] = c
 	s.mu.Unlock()
 	s.opening.Add(1)
+	s.flows.Add(1)
 	c.mu.Lock()
 	c.sendSyn()
 	c.arm(tcpTick)
 	c.mu.Unlock()
+}
+
+// serve hands a connection over to the handler
+func (s *stack) serve(c *tcpConn) {
+	defer s.flows.Add(-1)
+	s.handle(c, c.dst)
 }
 
 // refuse answers a segment of a connection that is not known with a reset
@@ -391,6 +415,9 @@ func (s *stack) refuse(f flow, seg segment) {
 func (s *stack) remove(c *tcpConn) {
 	if !c.established {
 		s.opening.Add(-1)
+		if c.counted {
+			s.flows.Add(-1)
+		}
 	}
 	s.mu.Lock()
 	if s.conns[c.flow] == c {
@@ -437,8 +464,11 @@ func (s *stack) handleUDP(p packet) {
 			quote = append(append(room[:0], p.ip...), u[:udpHeaderSize]...)
 		}
 		s.udp.HandleRefusablePacket(src, dst, b, quote)
-	} else if b.UDP = &src; !socket.queue.push(b) {
-		b.Release()
+	} else {
+		from := src // on the heap only here: the flows of a tun of apps need no copy of it (Rantau)
+		if b.UDP = &from; !socket.queue.push(b) {
+			b.Release()
+		}
 	}
 }
 
@@ -488,12 +518,15 @@ func (s *stack) sendUDP(payload []byte, src, dst netip.AddrPort) error {
 	if !srcIP.IsValid() || srcIP.Is4() != dstIP.Is4() || len(payload) > math.MaxUint16-udpHeaderSize {
 		return errors.New("failed to write udp packet of ", len(payload), " bytes from ", src, " to ", dst)
 	}
-	var b [ipv6HeaderSize + udpHeaderSize]byte
-	n := putIPHeader(b[:], protoUDP, srcIP, dstIP)
+	r := headerRooms.Get().(*headerRoom)
+	defer headerRooms.Put(r)
+	b := r.b[:ipv6HeaderSize+udpHeaderSize]
+	n := putIPHeader(b, protoUDP, srcIP, dstIP)
 	u := b[n : n+udpHeaderSize]
 	binary.BigEndian.PutUint16(u, src.Port())
 	binary.BigEndian.PutUint16(u[2:], dst.Port())
 	binary.BigEndian.PutUint16(u[4:], uint16(udpHeaderSize+len(payload)))
+	u[6], u[7] = 0, 0 // the room was used before
 	check := transportChecksum(b[:n], protoUDP, u, payload)
 	if check == 0 {
 		// zero stands for no checksum

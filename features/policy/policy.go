@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/features"
 )
@@ -20,6 +21,19 @@ type Timeout struct {
 	UplinkOnly time.Duration
 	// Timeout for an downlink only connection, i.e., the uplink of the connection has been closed.
 	DownlinkOnly time.Duration
+}
+
+// datagramIdle is the longest a UDP flow is kept without a datagram.
+const datagramIdle = 300 * time.Second
+
+// Idle is how long a connection of network may be silent before it is ended (Rantau). A TCP connection has the whole
+// ConnectionIdle: both sides say when it is over, and TCP's keepalives find a peer that is gone. Nothing says that a
+// UDP flow is over, so flows have 300 s at most (RFC 4787 asks for 2 minutes and recommends 5).
+func (t Timeout) Idle(network net.Network) time.Duration {
+	if network == net.Network_UDP {
+		return min(t.ConnectionIdle, datagramIdle)
+	}
+	return t.ConnectionIdle
 }
 
 // Stats contains settings for stats counters.

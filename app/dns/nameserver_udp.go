@@ -29,6 +29,7 @@ type ClassicNameServer struct {
 	requestsCleanup *task.Periodic
 	reqID           uint32
 	clientIP        net.IP
+	asked           func() // WithQuestionObserver; nil unless asked for
 }
 
 type udpDnsRequest struct {
@@ -187,6 +188,9 @@ func (s *ClassicNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<
 		return
 	}
 
+	if s.asked != nil && len(reqs) > 0 {
+		s.asked()
+	}
 	for _, req := range reqs {
 		udpReq := &udpDnsRequest{
 			dnsRequest: *req,

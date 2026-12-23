@@ -37,9 +37,11 @@ type Handler struct {
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
 
-	// refuseIPv6 and deferred are what the context of the instance asks for, see WithIPv6Refusal and
-	// WithDeferredStartup. mu guards stack and tun while they are set, activated and closed
+	// refuseIPv6, refused, maxFlows and deferred are what the context of the instance asks for, see WithIPv6Refusal,
+	// WithTCPRefusal, WithMaxFlows and WithDeferredStartup. mu guards stack and tun while they are set, activated and closed
 	refuseIPv6 bool
+	refused    netip.AddrPort
+	maxFlows   int
 	deferred   bool
 	mu         sync.Mutex
 	activated  bool
@@ -109,6 +111,8 @@ func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routin
 	t.policyManager = pm
 	t.dispatcher = dispatcher
 	t.refuseIPv6, _ = ctx.Value(ipv6RefusalKey{}).(bool)
+	t.refused, _ = ctx.Value(tcpRefusalKey{}).(netip.AddrPort)
+	t.maxFlows, _ = ctx.Value(maxFlowsKey{}).(int)
 	t.deferred, _ = ctx.Value(deferredStartupKey{}).(bool)
 
 	if len(t.tag) > 0 && pm.ForSystem().Stats.InboundUplink {
@@ -181,6 +185,8 @@ func (t *Handler) Start() error {
 		MTU:         t.config.MTU,
 		IdleTimeout: t.policyManager.ForLevel(t.config.UserLevel).Timeouts.ConnectionIdle,
 		RefuseIPv6:  t.refuseIPv6,
+		Refused:     t.refused,
+		MaxFlows:    t.maxFlows,
 	}
 	tunStack, err := NewStack(t.ctx, tunStackOptions, t)
 	if err != nil {

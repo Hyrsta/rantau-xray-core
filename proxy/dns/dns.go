@@ -13,6 +13,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	dns_proto "github.com/xtls/xray-core/common/protocol/dns"
 	"github.com/xtls/xray-core/common/session"
@@ -173,7 +174,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		dest.Port = h.rewriteServer.Port
 	}
 
-	errors.LogInfo(ctx, "handling DNS traffic to ", dest)
+	if log.GetSeverity() >= log.Severity_Info { // its arguments cost 2 allocations a lookup, at any level (Rantau)
+		errors.LogInfo(ctx, "handling DNS traffic to ", dest)
+	}
 
 	conn := &outboundConn{
 		dialer: func() (stat.Connection, error) {

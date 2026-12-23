@@ -225,7 +225,15 @@
 +}
 --- a/app/dns/dns.go
 +++ b/app/dns/dns.go
-@@ -29,17 +29,33 @@
+@@ -12,6 +12,7 @@
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/geodata"
++	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/common/utils"
+@@ -29,17 +30,44 @@
  	clients                []*Client
  	ctx                    context.Context
  	domainMatcher          geodata.DomainMatcher
@@ -242,11 +250,22 @@
 +// domainMatcherInfos is what each index Server.domainMatcher returns names: its client, and its rule's text for the
 +// debug log, kept only when the rules have one (ruleText). Rantau, 2026-12-10: before, a struct and a pointer to it for
 +// each rule; the engine's China list in two resolvers made that 0.4 MB of a running core's 1.4 MB.
++//
++// twins[i] are the clients after client i given the very same rules (one slice), next to it: the matcher holds those
++// rules once and a match names client i, then its twins, the order separate copies gave (Rantau, 2026-12-11: the
++// engine gives the China list to both AliDNS addresses, and the matcher held it twice).
 +type domainMatcherInfos struct {
 +	clients []uint16
 +	rules   []string
++	twins   map[uint16][]uint16
  }
  
++// sameRules reports whether a and b are one slice (not equal contents: comparing thousands of rules is the cost
++// being saved).
++func sameRules(a, b []*geodata.DomainRule) bool {
++	return len(a) > 0 && len(a) == len(b) && &a[0] == &b[0]
++}
++
 +func (m *domainMatcherInfos) add(clientIdx int, rule *geodata.DomainRule) {
 +	m.clients = append(m.clients, uint16(clientIdx))
 +	if !geodata.FixedLists() { // with fixed lists no rule has a text
@@ -264,16 +283,33 @@
  // New creates a new DNS server with given configuration.
  func New(ctx context.Context, config *Config) (*DNS, error) {
  	var clientIP net.IP
-@@ -93,7 +109,7 @@
+@@ -93,29 +121,38 @@
  	}
  
  	clients := make([]*Client, 0, len(config.NameServer))
 -	matcherInfos := make([]*DomainMatcherInfo, 0)
 +	var matcherInfos domainMatcherInfos
  	effectiveRules := make([]*geodata.DomainRule, 0)
++	// The last client whose rules were added alone (not after the local TLDs), and its first twin's owner.
++	lastIdx, lastOwner := -1, -1
++	var lastRules []*geodata.DomainRule
  
  	for _, ns := range config.NameServer {
-@@ -103,19 +119,13 @@
+ 		clientIdx := len(clients)
+ 		updateRules := func(isLocalNameServer bool) {
++			if !isLocalNameServer && lastIdx == clientIdx-1 && sameRules(ns.Domain, lastRules) {
++				if matcherInfos.twins == nil {
++					matcherInfos.twins = map[uint16][]uint16{}
++				}
++				matcherInfos.twins[uint16(lastOwner)] = append(matcherInfos.twins[uint16(lastOwner)], uint16(clientIdx))
++				lastIdx = clientIdx
++				return
++			}
++			lastIdx, lastOwner, lastRules = -1, -1, nil
++			if !isLocalNameServer && len(ns.Domain) > 0 {
++				lastIdx, lastOwner, lastRules = clientIdx, clientIdx, ns.Domain
++			}
+ 			// Prioritize local domains with specific TLDs or those without any dot for the local DNS
  			if isLocalNameServer {
  				effectiveRules = append(effectiveRules, localTLDsAndDotlessDomainsRules...)
  				for _, rule := range localTLDsAndDotlessDomainsRules {
@@ -295,7 +331,7 @@
  			}
  		}
  
-@@ -212,9 +222,29 @@
+@@ -212,9 +249,29 @@
  	if s.script != nil {
  		s.script.close()
  	}
@@ -325,7 +361,20 @@
  // IsOwnLink implements proxy.dns.ownLinkVerifier
  func (s *DNS) IsOwnLink(ctx context.Context) bool {
  	inbound := session.InboundFromContext(ctx)
-@@ -320,14 +350,14 @@
+@@ -309,8 +366,10 @@
+ func (s *DNS) sortClients(domain string) []*Client {
+ 	clients := make([]*Client, 0, len(s.clients))
+ 	clientUsed := make([]bool, len(s.clients))
+-	clientNames := make([]string, 0, len(s.clients))
+-	domainRules := []string{}
++	// The rule texts and client names only feed debug lines: built only when the log takes them (Rantau,
++	// 2026-12-11; before, a Sprintf per matched rule and the names at every lookup, at the engine's warning level).
++	debug := log.GetSeverity() >= log.Severity_Debug
++	var clientNames, domainRules []string
+ 
+ 	// Priority domain matching
+ 	hasMatch := false
+@@ -320,21 +379,31 @@
  			return matchSlice[i] < matchSlice[j]
  		})
  		for _, match := range matchSlice {
@@ -334,19 +383,65 @@
 -			domainRule := info.domainRule
 -			domainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, info.clientIdx))
 -			if clientUsed[info.clientIdx] {
-+			clientIdx := s.matcherInfos.clients[match]
-+			client := s.clients[clientIdx]
-+			domainRule := s.matcherInfos.rule(match)
-+			domainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, clientIdx))
-+			if clientUsed[clientIdx] {
- 				continue
+-				continue
++			owner := s.matcherInfos.clients[match]
++			twins := s.matcherInfos.twins[owner]
++			for t := -1; t < len(twins); t++ {
++				clientIdx := owner
++				if t >= 0 {
++					clientIdx = twins[t]
++				}
++				client := s.clients[clientIdx]
++				if debug {
++					domainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", s.matcherInfos.rule(match), clientIdx))
++				}
++				if clientUsed[clientIdx] {
++					continue
++				}
++				clientUsed[clientIdx] = true
++				clients = append(clients, client)
++				if debug {
++					clientNames = append(clientNames, client.Name())
++				}
++				hasMatch = true
++				if client.finalQuery {
++					logDecision(s.ctx, domain, domainRules, clientNames)
++					return clients
++				}
  			}
 -			clientUsed[info.clientIdx] = true
-+			clientUsed[clientIdx] = true
+-			clients = append(clients, client)
+-			clientNames = append(clientNames, client.Name())
+-			hasMatch = true
+-			if client.finalQuery {
+-				logDecision(s.ctx, domain, domainRules, clientNames)
+-				return clients
+-			}
+ 		}
+ 	}
+ 
+@@ -346,7 +415,9 @@
+ 			}
+ 			clientUsed[idx] = true
  			clients = append(clients, client)
- 			clientNames = append(clientNames, client.Name())
- 			hasMatch = true
-@@ -369,6 +399,15 @@
+-			clientNames = append(clientNames, client.Name())
++			if debug {
++				clientNames = append(clientNames, client.Name())
++			}
+ 			if client.finalQuery {
+ 				logDecision(s.ctx, domain, domainRules, clientNames)
+ 				return clients
+@@ -359,8 +430,7 @@
+ 	if len(clients) == 0 {
+ 		if len(s.clients) > 0 {
+ 			clients = append(clients, s.clients[0])
+-			clientNames = append(clientNames, s.clients[0].Name())
+-			errors.LogWarning(s.ctx, "domain ", domain, " will use the first DNS: ", clientNames)
++			errors.LogWarning(s.ctx, "domain ", domain, " will use the first DNS: ", []string{s.clients[0].Name()})
+ 		} else {
+ 			errors.LogError(s.ctx, "no DNS clients available for domain ", domain, " and no default clients configured")
+ 		}
+@@ -369,7 +439,19 @@
  	return clients
  }
  
@@ -360,9 +455,13 @@
 +}
 +
  func logDecision(ctx context.Context, domain string, domainRules []string, clientNames []string) {
++	if log.GetSeverity() < log.Severity_Debug {
++		return
++	}
  	if len(domainRules) > 0 {
  		errors.LogDebug(ctx, "domain ", domain, " matches following rules: ", domainRules)
-@@ -383,15 +422,28 @@
+ 	}
+@@ -383,15 +465,28 @@
  		return dns.ErrEmptyResponse
  	}
  
@@ -393,7 +492,7 @@
  	}
  	if go_errors.Is(noRNF, dns.ErrEmptyResponse) {
  		return dns.ErrEmptyResponse
-@@ -425,58 +477,70 @@
+@@ -425,58 +520,78 @@
  	return nil, 0, mergeQueryErrors(domain, errs)
  }
  
@@ -486,6 +585,14 @@
 +		}
 +		failed(client, err)
 +		return nil, 0, errs
++	}
++	// A member whose cache holds a live answer gives it at once, as its racer would: the race would start a
++	// goroutine and a timer for each member, for an answer already here (Rantau, 2026-12-11). Stale answers,
++	// misses and cached failures race as before. FakeDNS keeps no cache, so it never answers here.
++	for _, client := range members {
++		if ips, ttl, ok := client.cachedIP(domain, option); ok {
++			return ips, ttl, nil
++		}
 +	}
 +	results := asyncQueryAll(domain, option, members, s.ctx)
 +	for range members {
@@ -586,6 +693,138 @@
 +		}
 +	}
 +}
+--- a/app/dns/nameserver.go
++++ b/app/dns/nameserver.go
+@@ -8,6 +8,7 @@
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/geodata"
++	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/common/utils"
+@@ -83,7 +84,9 @@
+ 		dest.Network = net.Network_UDP
+ 	}
+ 	if dest.Network == net.Network_UDP { // UDP classic DNS mode
+-		return NewClassicNameServer(dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP), nil
++		server := NewClassicNameServer(dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
++		server.asked = questionObserver(ctx)
++		return server, nil
+ 	}
+ 	return nil, errors.New("No available name server could be created from ", dest)
+ }
+@@ -192,10 +195,40 @@
+ 	if len(ips) == 0 {
+ 		return nil, 0, dns.ErrEmptyResponse
+ 	}
++	return c.filterIPs(domain, ips, ttl)
++}
+ 
++// cachedIP is QueryIP's answer when the server's cache holds a live (not stale) answer with addresses that
++// the client's filters keep; ok is false otherwise, and nothing is asked. Rantau, 2026-12-11: parallelQuery
++// answers from it before racing a group (raceGroup), as each racer's QueryIP would from the same cache.
++func (c *Client) cachedIP(domain string, option dns.IPOption) (ips []net.IP, ttl uint32, ok bool) {
++	if c.checkSystem {
++		return nil, 0, false
++	}
++	option.IPv4Enable = option.IPv4Enable && c.ipOption.IPv4Enable
++	option.IPv6Enable = option.IPv6Enable && c.ipOption.IPv6Enable
++	server, cached := c.server.(CachedNameserver)
++	if !cached || !option.IPv4Enable && !option.IPv6Enable {
++		return nil, 0, false
++	}
++	if ips, ttl, ok = cachedIPs(server, domain, option); !ok {
++		return nil, 0, false
++	}
++	if ips, ttl, err := c.filterIPs(domain, ips, ttl); err == nil {
++		return ips, ttl, true
++	}
++	return nil, 0, false
++}
++
++// filterIPs applies the client's expectedIPs and unexpectedIPs to a server's addresses.
++// Its debug lines are written only when the log takes them: their arguments cost 4 allocations a lookup (Rantau).
++func (c *Client) filterIPs(domain string, ips []net.IP, ttl uint32) ([]net.IP, uint32, error) {
++	debug := log.GetSeverity() >= log.Severity_Debug
+ 	if c.expectedIPs != nil && !c.actPrior {
+ 		ips, _ = c.expectedIPs.FilterIPs(ips)
+-		errors.LogDebug(context.Background(), "domain ", domain, " expectedIPs ", ips, " matched at server ", c.Name())
++		if debug {
++			errors.LogDebug(context.Background(), "domain ", domain, " expectedIPs ", ips, " matched at server ", c.Name())
++		}
+ 		if len(ips) == 0 {
+ 			return nil, 0, dns.ErrEmptyResponse
+ 		}
+@@ -203,7 +236,9 @@
+ 
+ 	if c.unexpectedIPs != nil && !c.actUnprior {
+ 		_, ips = c.unexpectedIPs.FilterIPs(ips)
+-		errors.LogDebug(context.Background(), "domain ", domain, " unexpectedIPs ", ips, " matched at server ", c.Name())
++		if debug {
++			errors.LogDebug(context.Background(), "domain ", domain, " unexpectedIPs ", ips, " matched at server ", c.Name())
++		}
+ 		if len(ips) == 0 {
+ 			return nil, 0, dns.ErrEmptyResponse
+ 		}
+@@ -213,7 +248,9 @@
+ 		ipsNew, _ := c.expectedIPs.FilterIPs(ips)
+ 		if len(ipsNew) > 0 {
+ 			ips = ipsNew
+-			errors.LogDebug(context.Background(), "domain ", domain, " priorIPs ", ips, " matched at server ", c.Name())
++			if debug {
++				errors.LogDebug(context.Background(), "domain ", domain, " priorIPs ", ips, " matched at server ", c.Name())
++			}
+ 		}
+ 	}
+ 
+@@ -221,7 +258,9 @@
+ 		_, ipsNew := c.unexpectedIPs.FilterIPs(ips)
+ 		if len(ipsNew) > 0 {
+ 			ips = ipsNew
+-			errors.LogDebug(context.Background(), "domain ", domain, " unpriorIPs ", ips, " matched at server ", c.Name())
++			if debug {
++				errors.LogDebug(context.Background(), "domain ", domain, " unpriorIPs ", ips, " matched at server ", c.Name())
++			}
+ 		}
+ 	}
+ 
+--- a/app/dns/nameserver_cached.go
++++ b/app/dns/nameserver_cached.go
+@@ -32,7 +32,8 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
+ 					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheHit, Elapsed: 0, Error: err})
+ 					return ips, uint32(ttl), err
+ 				}
+-				if cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
++				// only addresses: a failure past its lifetime is asked again, or it would last an hour longer (Rantau, 2026-12-23)
++				if err == nil && cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
+ 					errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)
+ 					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Elapsed: 0, Error: err})
+ 					go pull(ctx, s, fqdn, option)
+@@ -47,6 +48,23 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
+ 	return fetch(ctx, s, fqdn, option)
+ }
+ 
++// cachedIPs is queryIP's answer from the cache alone: a live answer with addresses (ok), else nothing.
++func cachedIPs(s CachedNameserver, domain string, option dns.IPOption) ([]net.IP, uint32, bool) {
++	cache := s.getCacheController()
++	if cache.disableCache {
++		return nil, 0, false
++	}
++	rec := cache.findRecords(Fqdn(domain))
++	if rec == nil {
++		return nil, 0, false
++	}
++	ips, ttl, err := merge(option, rec.A, rec.AAAA)
++	if err != nil || ttl <= 0 || len(ips) == 0 {
++		return nil, 0, false
++	}
++	return ips, uint32(ttl), true
++}
++
+ func pull(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) {
+ 	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+ 	defer cancel()
 --- /dev/null
 +++ b/app/dns/nameserver_close_test.go
 @@ -0,0 +1,72 @@
@@ -847,7 +1086,15 @@
  import (
 --- a/app/dns/nameserver_udp.go
 +++ b/app/dns/nameserver_udp.go
-@@ -59,6 +59,18 @@
+@@ -29,6 +29,7 @@
+ 	requestsCleanup *task.Periodic
+ 	reqID           uint32
+ 	clientIP        net.IP
++	asked           func() // WithQuestionObserver; nil unless asked for
+ }
+ 
+ type udpDnsRequest struct {
+@@ -59,6 +60,18 @@
  	return s
  }
  
@@ -866,6 +1113,16 @@
  // Name implements Server.
  func (s *ClassicNameServer) Name() string {
  	return s.cacheController.name
+@@ -175,6 +188,9 @@
+ 		return
+ 	}
+ 
++	if s.asked != nil && len(reqs) > 0 {
++		s.asked()
++	}
+ 	for _, req := range reqs {
+ 		udpReq := &udpDnsRequest{
+ 			dnsRequest: *req,
 --- /dev/null
 +++ b/app/dns/network_changed_test.go
 @@ -0,0 +1,102 @@
@@ -972,8 +1229,29 @@
 +	}
 +}
 --- /dev/null
++++ b/app/dns/question_observer.go
+@@ -0,0 +1,18 @@
++package dns
++
++import "context"
++
++type questionObserverKey struct{}
++
++// WithQuestionObserver makes the classic (UDP) resolvers of an instance built with this context call asked each time
++// they send a question out: not for an answer from the cache, nor for one of the other kinds of resolver. An embedder
++// whose UDP resolvers stand behind its proxy server learns from it that a request to the server follows. asked must
++// return at once; it is given no name. Other users of this Xray copy keep normal behavior unless they opt in.
++func WithQuestionObserver(ctx context.Context, asked func()) context.Context {
++	return context.WithValue(ctx, questionObserverKey{}, asked)
++}
++
++func questionObserver(ctx context.Context) func() {
++	asked, _ := ctx.Value(questionObserverKey{}).(func())
++	return asked
++}
+--- /dev/null
 +++ b/app/dns/race_test.go
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,235 @@
 +package dns
 +
 +import (
@@ -983,6 +1261,7 @@
 +	"time"
 +
 +	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/geodata"
 +	"github.com/xtls/xray-core/common/net"
 +	feature_dns "github.com/xtls/xray-core/features/dns"
 +)
@@ -1121,6 +1400,93 @@
 +		t.Fatalf("rcode %d, want 3 (%v)", got, err)
 +	}
 +}
++
++// cachedRaceServer is a raceServer with a cache, as the engine's DoH and UDP name servers have.
++type cachedRaceServer struct {
++	raceServer
++	cache *CacheController
++}
++
++func (s *cachedRaceServer) QueryIP(ctx context.Context, domain string, option feature_dns.IPOption) ([]net.IP, uint32, error) {
++	return queryIP(ctx, s, domain, option)
++}
++func (s *cachedRaceServer) getCacheController() *CacheController { return s.cache }
++func (s *cachedRaceServer) sendQuery(context.Context, chan<- error, string, feature_dns.IPOption) {
++	s.asked.Add(1)
++}
++
++func cachedRace(name string, ips []net.IP, expire time.Time) *cachedRaceServer {
++	s := &cachedRaceServer{raceServer: raceServer{name: name}, cache: NewCacheController(name, false, true, 3600)}
++	if ips != nil {
++		s.cache.updateRecord(&dnsRequest{reqType: 1, domain: "a.example."}, &IPRecord{IP: ips, Expire: expire})
++	}
++	return s
++}
++
++// A member with a live cached answer answers the group without a race: no other member is asked, and no
++// goroutine is started for it (Rantau, 2026-12-11).
++func TestRaceAnswersFromALiveCacheWithoutRacing(t *testing.T) {
++	cold := cachedRace("cold", nil, time.Time{})
++	warm := cachedRace("warm", raceA, time.Now().Add(time.Minute))
++	server := raceDNS(raceClient(&cold.raceServer, 1), raceClient(&warm.raceServer, 1))
++	server.clients[0].server, server.clients[1].server = cold, warm
++	ips, ttl, err := server.parallelQuery("a.example", raceOption)
++	if err != nil || len(ips) != 1 || !ips[0].Equal(raceA[0]) || ttl < 50 {
++		t.Fatalf("got %v %d, %v", ips, ttl, err)
++	}
++	if cold.asked.Load() != 0 {
++		t.Error("the member without the answer was asked")
++	}
++	if allocs := testing.AllocsPerRun(100, func() { _, _, _ = server.parallelQuery("a.example", raceOption) }); allocs > 12 {
++		t.Errorf("%v allocations per cached lookup", allocs)
++	}
++}
++
++// A stale answer (serveStale) is not answered from the cache here: the members race as before, so the
++// stale answer still starts its background refresh.
++func TestRaceStaleCacheStillRaces(t *testing.T) {
++	a := cachedRace("a", raceA, time.Now().Add(-time.Minute))
++	b := cachedRace("b", raceA, time.Now().Add(-time.Minute))
++	server := raceDNS(raceClient(&a.raceServer, 1), raceClient(&b.raceServer, 1))
++	server.clients[0].server, server.clients[1].server = a, b
++	ips, ttl, err := server.parallelQuery("a.example", raceOption)
++	if err != nil || len(ips) != 1 || ttl != 1 {
++		t.Fatalf("got %v %d, %v", ips, ttl, err)
++	}
++	deadline := time.Now().Add(2 * time.Second)
++	for a.asked.Load()+b.asked.Load() == 0 && time.Now().Before(deadline) {
++		time.Sleep(5 * time.Millisecond)
++	}
++	if a.asked.Load()+b.asked.Load() == 0 {
++		t.Error("no background refresh of the stale answer")
++	}
++}
++
++// The client's expectedIPs apply to a cached answer as to a fresh one: a cached answer they set aside races.
++func TestRaceCachedAnswerKeepsTheClientsFilter(t *testing.T) {
++	a := cachedRace("a", raceB, time.Now().Add(time.Minute))
++	b := cachedRace("b", nil, time.Time{})
++	b.raceServer.ips = raceA
++	server := raceDNS(raceClient(&a.raceServer, 1), raceClient(&b.raceServer, 1))
++	server.clients[0].server, server.clients[1].server = a, b
++	matcher, err := geodata.IPReg.BuildIPMatcher(mustIPRules(t, "1.2.3.0/24"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	server.clients[0].expectedIPs, server.clients[1].expectedIPs = matcher, matcher
++	if _, _, ok := server.clients[0].cachedIP("a.example", raceOption); ok {
++		t.Fatal("a cached answer outside expectedIPs was given")
++	}
++}
++
++func mustIPRules(t *testing.T, cidrs ...string) []*geodata.IPRule {
++	t.Helper()
++	rules, err := geodata.ParseIPRules(cidrs)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return rules
++}
 --- /dev/null
 +++ b/app/dns/rule_text_test.go
 @@ -0,0 +1,47 @@
@@ -1238,6 +1604,241 @@
  package dns
  
  import (
+--- /dev/null
++++ b/app/dns/sort_clients_test.go
+@@ -0,0 +1,50 @@
++package dns
++
++import (
++	"testing"
++
++	"github.com/xtls/xray-core/common/geodata"
++	"github.com/xtls/xray-core/common/log"
++	"github.com/xtls/xray-core/common/net"
++)
++
++type warningOnly struct{}
++
++func (warningOnly) Handle(log.Message)     {}
++func (warningOnly) Severity() log.Severity { return log.Severity_Warning }
++
++// Below debug level, choosing a lookup's servers builds no debug text: only the list of clients and what is
++// used (Rantau, 2026-12-11; before, the client names and a Sprintf per matched rule at every lookup).
++func TestSortClientsBuildsNoDebugTextBelowDebug(t *testing.T) {
++	log.RegisterHandler(warningOnly{})
++	server := raceDNS(raceClient(&raceServer{name: "a"}, 1), raceClient(&raceServer{name: "b"}, 2), raceClient(&raceServer{name: "c"}, 3))
++	if got := len(server.sortClients("a.example")); got != 3 {
++		t.Fatalf("%d clients", got)
++	}
++	if allocs := testing.AllocsPerRun(100, func() { server.sortClients("a.example") }); allocs > 2 {
++		t.Errorf("%v allocations per choice", allocs)
++	}
++}
++
++// Below debug level, the expected-address filter's debug line costs nothing (Rantau, 2026-12-11).
++func TestFilterIPsBuildsNoDebugLineBelowDebug(t *testing.T) {
++	log.RegisterHandler(warningOnly{})
++	rules, err := geodata.ParseIPRules([]string{"1.2.3.0/24"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	matcher, err := geodata.IPReg.BuildIPMatcher(rules)
++	if err != nil {
++		t.Fatal(err)
++	}
++	client := raceClient(&raceServer{name: "a"}, 1)
++	client.expectedIPs = matcher
++	ips := []net.IP{{1, 2, 3, 4}, {5, 6, 7, 8}}
++	if got, _, err := client.filterIPs("a.example", ips, 60); err != nil || len(got) != 1 {
++		t.Fatalf("got %v, %v", got, err)
++	}
++	filter := testing.AllocsPerRun(100, func() { _, _ = matcher.FilterIPs(ips) })
++	if allocs := testing.AllocsPerRun(100, func() { _, _, _ = client.filterIPs("a.example", ips, 60) }); allocs > filter {
++		t.Errorf("%v allocations per filter, the matcher's own %v", allocs, filter)
++	}
++}
+--- /dev/null
++++ b/app/dns/stale_failure_test.go
+@@ -0,0 +1,46 @@
++package dns
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/features/dns"
++	"golang.org/x/net/dns/dnsmessage"
++)
++
++// recovered is a resolver that has an address for every name now.
++type recovered struct{ cache *CacheController }
++
++func (s recovered) getCacheController() *CacheController { return s.cache }
++
++func (s recovered) sendQuery(_ context.Context, _ chan<- error, fqdn string, _ dns.IPOption) {
++	s.cache.updateRecord(&dnsRequest{reqType: dnsmessage.TypeA, domain: fqdn, start: time.Now()},
++		&IPRecord{IP: []net.IP{{2, 2, 2, 2}}, Expire: time.Now().Add(time.Minute)})
++}
++
++// Only addresses are given past their lifetime. A failure is asked again: given, it would last as much longer, and the
++// app would hear of a site that works that it does not exist.
++func TestOnlyAddressesAreServedStale(t *testing.T) {
++	past := time.Now().Add(-time.Second)
++	for name, c := range map[string]struct {
++		kept IPRecord
++		want string
++	}{
++		"address":        {IPRecord{IP: []net.IP{{1, 1, 1, 1}}, Expire: past}, "1.1.1.1"},
++		"no such name":   {IPRecord{RCode: dnsmessage.RCodeNameError, Expire: past}, "2.2.2.2"},
++		"server failure": {IPRecord{RCode: dnsmessage.RCodeServerFailure, Expire: past}, "2.2.2.2"},
++		"no address":     {IPRecord{Expire: past}, "2.2.2.2"},
++	} {
++		t.Run(name, func(t *testing.T) {
++			server := recovered{NewCacheController("test", false, true, 3600)}
++			defer server.cache.cacheCleanup.Close()
++			server.cache.ips["site.example."] = &record{A: &c.kept}
++			ips, _, err := queryIP(t.Context(), server, "site.example", dns.IPOption{IPv4Enable: true})
++			if err != nil || len(ips) != 1 || ips[0].String() != c.want {
++				t.Fatalf("got %v, %v; want %s", ips, err, c.want)
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/app/dns/twins_test.go
+@@ -0,0 +1,130 @@
++package dns
++
++import (
++	"context"
++	"fmt"
++	"math/rand"
++	"slices"
++	"testing"
++
++	"github.com/xtls/xray-core/app/dispatcher"
++	"github.com/xtls/xray-core/app/policy"
++	"github.com/xtls/xray-core/app/proxyman"
++	_ "github.com/xtls/xray-core/app/proxyman/outbound"
++	"github.com/xtls/xray-core/common/geodata"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/serial"
++	"github.com/xtls/xray-core/core"
++	feature_dns "github.com/xtls/xray-core/features/dns"
++	"github.com/xtls/xray-core/proxy/freedom"
++	"google.golang.org/protobuf/proto"
++)
++
++// twinsDNS starts an instance whose resolver has the engine's Smart mode layout: three VPN servers given one list
++// (the first two skip the fallback, the last is final), two China servers given another, three servers without
++// rules. shared gives each list to its servers as one slice (twins); else each server gets a copy, as before.
++func twinsDNS(t *testing.T, vpn, china []*geodata.DomainRule, shared bool) *DNS {
++	t.Helper()
++	list := func(rules []*geodata.DomainRule) []*geodata.DomainRule {
++		if shared {
++			return rules
++		}
++		return slices.Clone(rules)
++	}
++	server := func(port uint32, policy uint32, rules []*geodata.DomainRule) *NameServer {
++		return &NameServer{Address: &net.Endpoint{Network: net.Network_UDP, Address: net.NewIPOrDomain(net.IPAddress([]byte{127, 0, 0, 1})), Port: port},
++			PolicyID: policy, Domain: rules, Tag: fmt.Sprint("ns", port)}
++	}
++	config := &Config{QueryStrategy: QueryStrategy_USE_IP4, EnableParallelQuery: true}
++	for i := uint32(0); i < 3; i++ {
++		ns := server(9001+i, 1+i, list(vpn))
++		ns.SkipFallback, ns.FinalQuery = true, i == 2
++		config.NameServer = append(config.NameServer, ns)
++	}
++	for i := uint32(0); i < 2; i++ {
++		config.NameServer = append(config.NameServer, server(9101+i, 4, list(china)))
++	}
++	for i := uint32(0); i < 3; i++ {
++		config.NameServer = append(config.NameServer, server(9201+i, 5+i, nil))
++	}
++	apps := []proto.Message{&dispatcher.Config{}, &proxyman.OutboundConfig{}, &policy.Config{}, config} // the dispatcher first, as the engine orders them
++	built := map[*serial.TypedMessage]proto.Message{}
++	c := &core.Config{Outbound: []*core.OutboundHandlerConfig{{ProxySettings: serial.ToTypedMessage(&freedom.Config{})}}}
++	for _, app := range apps {
++		entry := &serial.TypedMessage{Type: serial.GetMessageType(app)}
++		c.App = append(c.App, entry)
++		built[entry] = app
++	}
++	instance, err := core.NewWithContext(core.WithBuiltApps(context.Background(), built), c)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { instance.Close() })
++	return instance.GetFeature(feature_dns.ClientType()).(*DNS)
++}
++
++// The resolver given each list as one slice holds it once (twins) and picks, for every name, the same servers in
++// the same order as with a copy per server: a differential test over random rules of every kind and names that
++// hit them, their subdomains, keywords and nothing (Rantau, 2026-12-11).
++func TestTwinsChooseAsCopies(t *testing.T) {
++	random := rand.New(rand.NewSource(7))
++	word := func() string {
++		b := make([]byte, 3+random.Intn(6))
++		for i := range b {
++			b[i] = byte('a' + random.Intn(26))
++		}
++		return string(b)
++	}
++	kinds := []geodata.Domain_Type{geodata.Domain_Domain, geodata.Domain_Full, geodata.Domain_Substr, geodata.Domain_Domain, geodata.Domain_Regex}
++	rule := func(kind geodata.Domain_Type, value string) *geodata.DomainRule {
++		return &geodata.DomainRule{Value: &geodata.DomainRule_Custom{Custom: &geodata.Domain{Type: kind, Value: value}}}
++	}
++	var names []string
++	list := func(n int) []*geodata.DomainRule {
++		rules := make([]*geodata.DomainRule, 0, n)
++		for range n {
++			kind := kinds[random.Intn(len(kinds))]
++			value := word() + "." + []string{"com", "cn", "net"}[random.Intn(3)]
++			if kind == geodata.Domain_Substr {
++				value = word()
++			}
++			if kind == geodata.Domain_Regex {
++				value = "^" + word() + `[0-9]+\.example\.org$`
++				names = append(names, value[1:len(value)-23]+"42.example.org")
++			} else {
++				names = append(names, value, word()+"."+value, "x"+value+".io")
++			}
++			rules = append(rules, rule(kind, value))
++		}
++		return rules
++	}
++	vpn, china := list(300), list(3000)
++	china = append(china, vpn[:40]...) // names in both lists
++	for range 2000 {
++		names = append(names, word()+"."+word()+".com")
++	}
++	sharedDNS, copiedDNS := twinsDNS(t, vpn, china, true), twinsDNS(t, vpn, china, false)
++	if len(sharedDNS.matcherInfos.clients) != len(vpn)+len(china) || len(copiedDNS.matcherInfos.clients) != 3*len(vpn)+2*len(china) {
++		t.Fatalf("rules held: shared %d, copied %d", len(sharedDNS.matcherInfos.clients), len(copiedDNS.matcherInfos.clients))
++	}
++	tags := func(clients []*Client) (s []string) {
++		for _, c := range clients {
++			s = append(s, c.tag)
++		}
++		return s
++	}
++	matched := 0
++	for _, name := range names {
++		got, want := tags(sharedDNS.sortClients(name)), tags(copiedDNS.sortClients(name))
++		if !slices.Equal(got, want) {
++			t.Fatalf("%s: shared %v, copied %v", name, got, want)
++		}
++		if len(copiedDNS.domainMatcher.Match(name)) > 0 {
++			matched++
++		}
++	}
++	if matched < len(names)/2 || matched == len(names) {
++		t.Fatalf("only %d of %d names matched a rule", matched, len(names))
++	}
++	t.Logf("%d names, %d matched a rule", len(names), matched)
++}
 --- a/app/proxyman/inbound/worker.go
 +++ b/app/proxyman/inbound/worker.go
 @@ -18,9 +18,7 @@
@@ -1373,6 +1974,82 @@
  package router
  
  import (
+--- a/common/buf/buffer.go
++++ b/common/buf/buffer.go
+@@ -15,8 +15,6 @@
+ 
+ var ErrBufferFull = errors.New("buffer is full")
+ 
+-var pool = bytespool.GetPool(Size)
+-
+ // ownership represents the data owner of the buffer.
+ type ownership uint8
+ 
+@@ -39,15 +37,8 @@
+ 
+ // New creates a Buffer with 0 length and 8K capacity, managed.
+ func New() *Buffer {
+-	buf := pool.Get().([]byte)
+-	if cap(buf) >= Size {
+-		buf = buf[:Size]
+-	} else {
+-		buf = make([]byte, Size)
+-	}
+-
+ 	return &Buffer{
+-		v: buf,
++		v: bytespool.Alloc(Size),
+ 	}
+ }
+ 
+@@ -80,15 +71,8 @@
+ // StackNew creates a new Buffer object on stack, managed.
+ // This method is for buffers that is released in the same function.
+ func StackNew() Buffer {
+-	buf := pool.Get().([]byte)
+-	if cap(buf) >= Size {
+-		buf = buf[:Size]
+-	} else {
+-		buf = make([]byte, Size)
+-	}
+-
+-	return Buffer{
+-		v: buf,
++	return Buffer{
++		v: bytespool.Alloc(Size),
+ 	}
+ }
+ 
+@@ -113,7 +97,7 @@
+ 	switch b.ownership {
+ 	case managed:
+ 		if cap(p) == Size {
+-			pool.Put(p)
++			bytespool.Free(p)
+ 		}
+ 	case bytespools:
+ 		bytespool.Free(p)
+--- a/common/buf/buffer_test.go
++++ b/common/buf/buffer_test.go
+@@ -222,3 +222,18 @@
+ 		buffer.Clear()
+ 	}
+ }
++
++// A released Buffer gives its bytes back without an allocation: New and Release cost the Buffer alone (Rantau)
++func TestNewAndReleaseAllocateTheBufferOnly(t *testing.T) {
++	New().Release()
++	if n := testing.AllocsPerRun(1000, func() {
++		b := New()
++		b.Extend(Size)
++		b.Release()
++	}); n > 1 {
++		t.Errorf("New and Release: %v allocations, want 1 (the Buffer)", n)
++	}
++	if n := testing.AllocsPerRun(1000, func() { NewWithSize(1500).Release() }); n > 1 {
++		t.Errorf("NewWithSize and Release: %v allocations, want 1 (the Buffer)", n)
++	}
++}
 --- a/common/buf/io.go
 +++ b/common/buf/io.go
 @@ -60,11 +60,10 @@
@@ -1400,6 +2077,298 @@
  		return nil, nil
  	}
  }
+--- /dev/null
++++ b/common/buf/readv_error_test.go
+@@ -0,0 +1,67 @@
++//go:build !wasm && !openbsd
++
++package buf
++
++import (
++	"io"
++	"net"
++	"testing"
++	"time"
++)
++
++// A connection that breaks ends the read into several buffers at once, whether the read waits already or comes after
++// the break. The system reports the break to one read only: taken for "nothing there yet", it left the reader waiting.
++func TestReadVEndsWhenTheConnectionBreaks(t *testing.T) {
++	for _, waiting := range []bool{true, false} {
++		name := "the read comes after the break"
++		if waiting {
++			name = "the read waits already"
++		}
++		t.Run(name, func(t *testing.T) {
++			l, err := net.Listen("tcp", "127.0.0.1:0")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer l.Close()
++			near, err := net.Dial("tcp", l.Addr().String())
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer near.Close()
++			far, err := l.Accept()
++			if err != nil {
++				t.Fatal(err)
++			}
++			raw, err := near.(*net.TCPConn).SyscallConn()
++			if err != nil {
++				t.Fatal(err)
++			}
++			r := NewReadVReader(near, raw, nil)
++			r.alloc.current = 8 // as after a large read; at 1 an ordinary Read is used
++			end := make(chan error, 1)
++			read := func() {
++				mb, err := r.ReadMultiBuffer()
++				ReleaseMulti(mb)
++				end <- err
++			}
++			if waiting {
++				go read()
++				time.Sleep(50 * time.Millisecond)
++			}
++			_ = far.(*net.TCPConn).SetLinger(0) // closing resets the connection
++			_ = far.Close()
++			if !waiting {
++				time.Sleep(50 * time.Millisecond)
++				go read()
++			}
++			select {
++			case err := <-end:
++				if err == nil || err == io.EOF {
++					t.Fatalf("the read ended with %v, not with the reset", err)
++				}
++			case <-time.After(3 * time.Second):
++				t.Fatal("still reading 3 s after the connection was reset")
++			}
++		})
++	}
++}
+--- a/common/buf/readv_posix.go
++++ b/common/buf/readv_posix.go
+@@ -4,6 +4,7 @@
+ package buf
+ 
+ import (
++	"os"
+ 	"syscall"
+ 	"unsafe"
+ )
+@@ -26,12 +27,19 @@
+ 	r.iovecs = iovecs
+ }
+ 
+-func (r *posixReader) Read(fd uintptr) int32 {
+-	n, _, e := syscall.Syscall(syscall.SYS_READV, fd, uintptr(unsafe.Pointer(&r.iovecs[0])), uintptr(len(r.iovecs)))
+-	if e != 0 {
+-		return -1
++func (r *posixReader) Read(fd uintptr) (int32, error) {
++	for {
++		n, _, e := syscall.Syscall(syscall.SYS_READV, fd, uintptr(unsafe.Pointer(&r.iovecs[0])), uintptr(len(r.iovecs)))
++		switch e {
++		case 0:
++			return int32(n), nil
++		case syscall.EINTR:
++		case syscall.EAGAIN:
++			return -1, nil
++		default:
++			return -1, os.NewSyscallError("readv", e)
++		}
+ 	}
+-	return int32(n)
+ }
+ 
+ func (r *posixReader) Clear() {
+--- a/common/buf/readv_reader.go
++++ b/common/buf/readv_reader.go
+@@ -46,7 +46,8 @@
+ 
+ type multiReader interface {
+ 	Init([]*Buffer)
+-	Read(fd uintptr) int32
++	// Read returns less than 0 and no error when there is nothing to read yet.
++	Read(fd uintptr) (int32, error)
+ 	Clear()
+ }
+ 
+@@ -77,8 +78,13 @@
+ 
+ 	r.mr.Init(bs)
+ 	var nBytes int32
++	var readErr error
+ 	err := r.rawConn.Read(func(fd uintptr) bool {
+-		n := r.mr.Read(fd)
++		n, err := r.mr.Read(fd)
++		if err != nil {
++			readErr = err // the system reports it once: waiting on would never end
++			return true
++		}
+ 		if n < 0 {
+ 			return false
+ 		}
+@@ -88,6 +94,9 @@
+ 	})
+ 	r.mr.Clear()
+ 
++	if err == nil {
++		err = readErr
++	}
+ 	if err != nil {
+ 		ReleaseMulti(MultiBuffer(bs))
+ 		return nil, err
+--- a/common/buf/readv_unix.go
++++ b/common/buf/readv_unix.go
+@@ -20,12 +20,19 @@
+ 	r.iovs = iovs
+ }
+ 
+-func (r *unixReader) Read(fd uintptr) int32 {
+-	n, e := unix.Readv(int(fd), r.iovs)
+-	if e != nil {
+-		return -1
++func (r *unixReader) Read(fd uintptr) (int32, error) {
++	for {
++		n, e := unix.Readv(int(fd), r.iovs)
++		switch e {
++		case nil:
++			return int32(n), nil
++		case unix.EINTR:
++		case unix.EAGAIN:
++			return -1, nil
++		default:
++			return -1, e
++		}
+ 	}
+-	return int32(n)
+ }
+ 
+ func (r *unixReader) Clear() {
+--- a/common/buf/readv_windows.go
++++ b/common/buf/readv_windows.go
+@@ -26,22 +26,22 @@
+ 	r.bufs = r.bufs[:0]
+ }
+ 
+-func (r *windowsReader) Read(fd uintptr) int32 {
++func (r *windowsReader) Read(fd uintptr) (int32, error) {
+ 	// On the first invocation, we return -1 to indicate "not ready"
+ 	// to make rawConn.Read wait for readability using the runtime's own mechanism
+ 	// because syscall.WSARecv() is a blocking call when used with nil OVERLAPPED
+ 	if !r.ready {
+ 		r.ready = true
+-		return -1
++		return -1, nil
+ 	}
+ 
+ 	var nBytes uint32
+ 	var flags uint32
+ 	err := syscall.WSARecv(syscall.Handle(fd), &r.bufs[0], uint32(len(r.bufs)), &nBytes, &flags, nil, nil)
+ 	if err != nil {
+-		return -1
++		return -1, nil // rawConn.Read reads again itself and returns the error
+ 	}
+-	return int32(nBytes)
++	return int32(nBytes), nil
+ }
+ 
+ func newMultiReader() multiReader {
+--- a/common/bytespool/pool.go
++++ b/common/bytespool/pool.go
+@@ -1,10 +1,16 @@
+ package bytespool
+ 
+-import "sync"
++import (
++	"sync"
++	"unsafe"
++)
+ 
++// The pools keep the first byte of each array rather than a slice of it: a pointer goes into a sync.Pool as it is,
++// while a slice is copied to the heap first, one allocation at every Free and every Buffer released. Every pool's
++// arrays are at least its size (Rantau, 2026-12-10).
+ func createAllocFunc(size int32) func() interface{} {
+ 	return func() interface{} {
+-		return make([]byte, size)
++		return unsafe.SliceData(make([]byte, size))
+ 	}
+ }
+ 
+@@ -34,7 +40,8 @@
+ }
+ 
+ // GetPool returns a sync.Pool that generates bytes array with at least the given size.
+-// It may return nil if no such pool exists.
++// It may return nil if no such pool exists. What it holds is a *byte, the first of an array of the pool's
++// size: Alloc and Free take and give them as slices.
+ //
+ // xray:api:stable
+ func GetPool(size int32) *sync.Pool {
+@@ -50,9 +57,10 @@
+ //
+ // xray:api:stable
+ func Alloc(size int32) []byte {
+-	pool := GetPool(size)
+-	if pool != nil {
+-		return pool.Get().([]byte)
++	for idx, ps := range poolSize {
++		if size <= ps {
++			return unsafe.Slice(pool[idx].Get().(*byte), ps)
++		}
+ 	}
+ 	return make([]byte, size)
+ }
+@@ -62,10 +70,9 @@
+ // xray:api:stable
+ func Free(b []byte) {
+ 	size := int32(cap(b))
+-	b = b[0:cap(b)]
+ 	for i := numPools - 1; i >= 0; i-- {
+ 		if size >= poolSize[i] {
+-			pool[i].Put(b)
++			pool[i].Put(unsafe.SliceData(b[:cap(b)]))
+ 			return
+ 		}
+ 	}
+--- /dev/null
++++ b/common/bytespool/pool_test.go
+@@ -0,0 +1,34 @@
++package bytespool
++
++import "testing"
++
++// A slice put into a sync.Pool is copied to the heap first; the pools keep a pointer instead, so that giving one
++// back allocates nothing (Rantau, 2026-12-10)
++func TestFreeAllocatesNothing(t *testing.T) {
++	for _, size := range []int32{100, 2048, 8192, 30000, 131072} {
++		Free(Alloc(size)) // the pool's first
++		if n := testing.AllocsPerRun(1000, func() { Free(Alloc(size)) }); n != 0 {
++			t.Errorf("Alloc and Free of %d bytes: %v allocations, want 0", size, n)
++		}
++	}
++}
++
++func TestAllocIsThePoolsSize(t *testing.T) {
++	for _, c := range []struct{ size, want int32 }{{1, 2048}, {2048, 2048}, {2049, 8192}, {8192, 8192}, {131072, 131072}, {131073, 131073}} {
++		b := Alloc(c.size)
++		if int32(len(b)) != c.want || int32(cap(b)) != c.want {
++			t.Errorf("Alloc(%d): len %d cap %d, want %d", c.size, len(b), cap(b), c.want)
++		}
++		Free(b)
++	}
++	// a larger slice given back to a smaller pool, or part of one, comes out at that pool's size
++	big := make([]byte, 10000)
++	Free(big[100:])
++	for i := 0; i < 10; i++ {
++		if b := Alloc(8192); len(b) != 8192 || cap(b) != 8192 {
++			t.Fatalf("after a larger slice was given back: len %d cap %d", len(b), cap(b))
++		}
++	}
++	Free(nil) // nothing to keep
++	Free(make([]byte, 0, 100))
++}
 --- a/common/common.go
 +++ b/common/common.go
 @@ -4,7 +4,6 @@
@@ -1878,6 +2847,18 @@
  package log
  
  import (
+--- a/common/net/address.go
++++ b/common/net/address.go
+@@ -115,7 +115,8 @@
+ 		}
+ 		return addr
+ 	default:
+-		errors.LogError(context.Background(), "invalid IP format: ", ip)
++		// a copy, so that ip stays where it is: a caller's array is not moved to the heap for this line (Rantau)
++		errors.LogError(context.Background(), "invalid IP format: ", bytes.Clone(ip))
+ 		return nil
+ 	}
+ }
 --- a/common/session/context.go
 +++ b/common/session/context.go
 @@ -202,3 +202,44 @@
@@ -2270,6 +3251,46 @@
  		if err != nil {
  			return true, err
  		}
+--- a/features/policy/policy.go
++++ b/features/policy/policy.go
+@@ -6,6 +6,7 @@
+ 	"sync/atomic"
+ 	"time"
+ 
++	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/platform"
+ 	"github.com/xtls/xray-core/features"
+ )
+@@ -22,6 +23,19 @@
+ 	DownlinkOnly time.Duration
+ }
+ 
++// datagramIdle is the longest a UDP flow is kept without a datagram.
++const datagramIdle = 300 * time.Second
++
++// Idle is how long a connection of network may be silent before it is ended (Rantau). A TCP connection has the whole
++// ConnectionIdle: both sides say when it is over, and TCP's keepalives find a peer that is gone. Nothing says that a
++// UDP flow is over, so flows have 300 s at most (RFC 4787 asks for 2 minutes and recommends 5).
++func (t Timeout) Idle(network net.Network) time.Duration {
++	if network == net.Network_UDP {
++		return min(t.ConnectionIdle, datagramIdle)
++	}
++	return t.ConnectionIdle
++}
++
+ // Stats contains settings for stats counters.
+ type Stats struct {
+ 	// Whether or not to enable stat counter for user uplink traffic.
+--- a/main/distro/all/all.go
++++ b/main/distro/all/all.go
+@@ -59,6 +59,7 @@
+ 	_ "github.com/xtls/xray-core/transport/internet/reality"
+ 	_ "github.com/xtls/xray-core/transport/internet/splithttp"
+ 	_ "github.com/xtls/xray-core/transport/internet/tcp"
++	_ "github.com/xtls/xray-core/transport/internet/tcp/listen"
+ 	_ "github.com/xtls/xray-core/transport/internet/tls"
+ 	_ "github.com/xtls/xray-core/transport/internet/udp"
+ 	_ "github.com/xtls/xray-core/transport/internet/websocket"
 --- a/proxy/blackhole/blackhole.go
 +++ b/proxy/blackhole/blackhole.go
 @@ -5,6 +5,7 @@
@@ -2402,7 +3423,7 @@
 +}
 --- a/proxy/dns/dns.go
 +++ b/proxy/dns/dns.go
-@@ -6,6 +6,7 @@
+@@ -6,17 +6,18 @@
  	"io"
  	"strings"
  	"sync"
@@ -2410,7 +3431,11 @@
  	"time"
  
  	"github.com/xtls/xray-core/common"
-@@ -16,7 +17,6 @@
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/geodata"
++	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
  	dns_proto "github.com/xtls/xray-core/common/protocol/dns"
  	"github.com/xtls/xray-core/common/session"
  	"github.com/xtls/xray-core/common/signal"
@@ -2418,11 +3443,21 @@
  	"github.com/xtls/xray-core/core"
  	"github.com/xtls/xray-core/features/dns"
  	"github.com/xtls/xray-core/features/policy"
-@@ -225,7 +225,43 @@
+@@ -173,7 +174,9 @@
+ 		dest.Port = h.rewriteServer.Port
  	}
+ 
+-	errors.LogInfo(ctx, "handling DNS traffic to ", dest)
++	if log.GetSeverity() >= log.Severity_Info { // its arguments cost 2 allocations a lookup, at any level (Rantau)
++		errors.LogInfo(ctx, "handling DNS traffic to ", dest)
++	}
+ 
+ 	conn := &outboundConn{
+ 		dialer: func() (stat.Connection, error) {
+@@ -226,6 +229,42 @@
  	timer := signal.CancelAfterInactivity(ctx, terminate, h.timeout)
  	defer timer.SetTimeout(0)
-+
+ 
 +	response := func() error {
 +		defer timer.SetTimeout(0)
 +		if !conn.waitDialed() {
@@ -2445,7 +3480,7 @@
 +			}
 +		}
 +	}
- 
++
 +	// Answers come only on the connection to dest, dialed for the first query sent on (Direct, the resolver's own
 +	// link), so their reader starts with that query. A flow whose queries are all answered here (every lookup
 +	// hijacked, as an app's lookups through a TUN are) never dials: its answers' reader waited out the flow's whole
@@ -2462,7 +3497,7 @@
  	request := func() error {
  		defer timer.SetTimeout(0)
  		for {
-@@ -240,7 +276,7 @@
+@@ -240,7 +279,7 @@
  			timer.Update()
  
  			if h.isOwnLink(ctx) {
@@ -2471,7 +3506,7 @@
  					return err
  				}
  				continue
-@@ -274,7 +310,7 @@
+@@ -274,7 +313,7 @@
  					go h.handleIPQuery(id, qType, domain, writer, timer)
  				}
  			case RuleAction_Direct:
@@ -2480,7 +3515,7 @@
  					return err
  				}
  			default:
-@@ -283,30 +319,25 @@
+@@ -283,30 +322,25 @@
  		}
  	}
  
@@ -2527,7 +3562,7 @@
  	return nil
  }
  
-@@ -498,6 +529,20 @@
+@@ -498,6 +532,20 @@
  	return c.conn.Read(b)
  }
  
@@ -2548,6 +3583,16 @@
  func (c *outboundConn) Close() error {
  	c.access.Lock()
  	c.closed = true
+--- a/proxy/dns/dns_test.go
++++ b/proxy/dns/dns_test.go
+@@ -22,6 +22,7 @@
+ 	"github.com/xtls/xray-core/proxy/dokodemo"
+ 	"github.com/xtls/xray-core/testing/servers/tcp"
+ 	"github.com/xtls/xray-core/testing/servers/udp"
++	_ "github.com/xtls/xray-core/transport/internet/tcp/listen" // TestTCPDNSTunnel's inbound listens over TCP
+ )
+ 
+ type staticHandler struct{}
 --- /dev/null
 +++ b/proxy/dns/wait_dialed_test.go
 @@ -0,0 +1,146 @@
@@ -2707,11 +3752,10 @@
  	"github.com/xtls/xray-core/features/policy"
  	"github.com/xtls/xray-core/features/stats"
  	"github.com/xtls/xray-core/proxy"
-@@ -61,6 +62,14 @@
- 			return h.Init(config.(*Config), pm)
+@@ -62,6 +63,14 @@
  		}); err != nil {
  			return nil, err
-+		}
+ 		}
 +		if home := mainlandSitesFrom(ctx); home != nil {
 +			if err := core.RequireFeatures(ctx, func(resolver dns.Client) error {
 +				h.home, h.homeResolver = home, resolver
@@ -2719,9 +3763,10 @@
 +			}); err != nil {
 +				return nil, err
 +			}
- 		}
++		}
  		return h, nil
  	}))
+ 
 @@ -98,6 +107,9 @@
  	finalRules      []*FinalRule
  	resolveStrategy internet.DomainStrategy
@@ -2747,10 +3792,12 @@
  	input := link.Reader
  	output := link.Writer
  
-@@ -391,6 +411,8 @@
+@@ -390,7 +410,9 @@
+ 		if newCancel != nil {
  			newCancel()
  		}
- 	}, plcy.Timeouts.ConnectionIdle)
+-	}, plcy.Timeouts.ConnectionIdle)
++	}, plcy.Timeouts.Idle(destination.Network))
 +	// Ends with the connection (Rantau, 2026-12-09), as the VLESS outbound's: no wake a second after it closed.
 +	defer timer.SetTimeout(0)
  
@@ -3246,14 +4293,16 @@
  	"syscall"
  
  	"github.com/xtls/xray-core/common"
-@@ -35,6 +36,14 @@
+@@ -35,6 +36,16 @@
  	sniffingRequest session.SniffingRequest
  	uplinkCounter   stats.Counter
  	downlinkCounter stats.Counter
 +
-+	// refuseIPv6 and deferred are what the context of the instance asks for, see WithIPv6Refusal and
-+	// WithDeferredStartup. mu guards stack and tun while they are set, activated and closed
++	// refuseIPv6, refused, maxFlows and deferred are what the context of the instance asks for, see WithIPv6Refusal,
++	// WithTCPRefusal, WithMaxFlows and WithDeferredStartup. mu guards stack and tun while they are set, activated and closed
 +	refuseIPv6 bool
++	refused    netip.AddrPort
++	maxFlows   int
 +	deferred   bool
 +	mu         sync.Mutex
 +	activated  bool
@@ -3261,24 +4310,28 @@
  }
  
  type tunUDPStatsWriter struct {
-@@ -99,6 +108,8 @@
+@@ -99,6 +110,10 @@
  	t.ctx = core.ToBackgroundDetachedContext(ctx)
  	t.policyManager = pm
  	t.dispatcher = dispatcher
 +	t.refuseIPv6, _ = ctx.Value(ipv6RefusalKey{}).(bool)
++	t.refused, _ = ctx.Value(tcpRefusalKey{}).(netip.AddrPort)
++	t.maxFlows, _ = ctx.Value(maxFlowsKey{}).(int)
 +	t.deferred, _ = ctx.Value(deferredStartupKey{}).(bool)
  
  	if len(t.tag) > 0 && pm.ForSystem().Stats.InboundUplink {
  		statsManager := core.MustFromContext(ctx).GetFeature(stats.ManagerType()).(stats.Manager)
-@@ -169,6 +180,7 @@
+@@ -169,6 +184,9 @@
  		Tun:         tunInterface,
  		MTU:         t.config.MTU,
  		IdleTimeout: t.policyManager.ForLevel(t.config.UserLevel).Timeouts.ConnectionIdle,
 +		RefuseIPv6:  t.refuseIPv6,
++		Refused:     t.refused,
++		MaxFlows:    t.maxFlows,
  	}
  	tunStack, err := NewStack(t.ctx, tunStackOptions, t)
  	if err != nil {
-@@ -176,7 +188,10 @@
+@@ -176,7 +194,10 @@
  		return err
  	}
  
@@ -3290,7 +4343,7 @@
  	if err != nil {
  		_ = tunStack.Close()
  		_ = tunInterface.Close()
-@@ -202,13 +217,36 @@
+@@ -202,11 +223,34 @@
  		}
  	}
  
@@ -3307,8 +4360,8 @@
  
  	errors.LogInfo(t.ctx, tunName, " up")
  	return nil
- }
- 
++}
++
 +// Activate starts packet reads for an instance created with WithDeferredStartup.
 +// Call only after the core instance and its outbounds have started.
 +func (t *Handler) Activate() error {
@@ -3322,12 +4375,10 @@
 +	}
 +	t.activated = true
 +	return t.stack.Start()
-+}
-+
+ }
+ 
  // HandleConnection pass the connection coming from the ip stack to the routing dispatcher
- func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
- 	// when handling is done with any outcome, always signal back to the incoming connection
-@@ -218,6 +256,9 @@
+@@ -218,6 +262,9 @@
  	ctx, cancel := context.WithCancel(t.ctx)
  	defer cancel()
  	ctx = c.ContextWithID(ctx, session.NewID())
@@ -3337,7 +4388,7 @@
  
  	source := net.DestinationFromAddr(conn.RemoteAddr())
  
-@@ -263,9 +304,18 @@
+@@ -263,9 +310,18 @@
  	}
  }
  
@@ -3358,6 +4409,54 @@
  }
  
  // Network implements proxy.Inbound
+--- /dev/null
++++ b/proxy/tun/header_room_test.go
+@@ -0,0 +1,45 @@
++package tun
++
++import (
++	"net/netip"
++	"testing"
++)
++
++// The headers of what is written to the tun are put together in a kept room rather than on the stack, where they
++// would be moved to the heap, one allocation for each segment and datagram; a room used before still makes the same
++// packet (Rantau, 2026-12-10)
++func TestUDPWritesAllocateNothing(t *testing.T) {
++	var written [][]byte
++	l := newLink()
++	l.out = func(packet []byte) { written = append(written, packet) }
++	s := &stack{tun: l, mtu: testMTU}
++	src, dst := netip.MustParseAddrPort("198.51.100.1:443"), netip.MustParseAddrPort("10.0.0.2:50000")
++	payload := []byte("a datagram's payload")
++	// a room with something else in it first
++	r := headerRooms.Get().(*headerRoom)
++	for i := range r.b {
++		r.b[i] = 0xa5
++	}
++	headerRooms.Put(r)
++	if err := s.sendUDP(payload, src, dst); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.sendUDP(payload, src, dst); err != nil {
++		t.Fatal(err)
++	}
++	for _, packet := range written {
++		p, ok := parsePacket(packet, 0)
++		if !ok || !p.verified() || p.src != src.Addr() || p.dst != dst.Addr() {
++			t.Fatalf("a wrong packet: %x", packet)
++		}
++	}
++	s.tun = sink{l}
++	if n := testing.AllocsPerRun(1000, func() { _ = s.sendUDP(payload, src, dst) }); n != 0 {
++		t.Errorf("a datagram written to the tun: %v allocations, want 0", n)
++	}
++}
++
++// sink is a tun that drops what is written to it
++type sink struct{ *link }
++
++func (sink) WritePacket(header, payload []byte) error { return nil }
 --- a/proxy/tun/packet.go
 +++ b/proxy/tun/packet.go
 @@ -50,6 +50,9 @@
@@ -3389,42 +4488,54 @@
  	}
 --- a/proxy/tun/stack.go
 +++ b/proxy/tun/stack.go
-@@ -43,6 +43,9 @@
+@@ -43,6 +43,15 @@
  	// has come a long way, so its checksums are looked at, nothing but that way limits the windows, and the
  	// segments of TCP carry the times of both sides if the other side has them
  	Remote bool
 +	// RefuseIPv6 answers every IPv6 TCP and UDP packet that would open a connection with a refusal at once:
 +	// a reset, or port unreachable. Programs then use IPv4 instead of waiting for a way that does not exist
 +	RefuseIPv6 bool
++	// Refused, if set, is where nobody behind the tun is let: a TCP connection to it is answered with a reset at once
++	Refused netip.AddrPort
++	// MaxFlows is how many TCP connections, and how many UDP flows, the handler has at once at most, if it is not 0.
++	// One more TCP connection is answered with a reset; one more UDP flow ends the one that has been
++	// silent longest, and at most as many again are on their way out
++	MaxFlows int
  }
  
  // flow is what the packets of one connection have in common, src is the side of the system
-@@ -66,6 +69,8 @@
+@@ -66,6 +75,13 @@
  	verify bool
  	// stamps is set if connections carry the times of RFC 7323 when the other side does
  	stamps bool
 +	// refuseIPv6 is StackOptions.RefuseIPv6
 +	refuseIPv6 bool
++	// refused and maxFlows are StackOptions.Refused and MaxFlows. flows is how many TCP connections of the other side
++	// there are, from their SYN until they are gone and the handler has returned
++	refused  netip.AddrPort
++	maxFlows int
++	flows    atomic.Int32
  	// handle is given every new connection that the other side opens. Without it those are refused
  	handle func(conn net.Conn, destination net.Destination)
  	udp    *udpConnectionHandler
-@@ -104,6 +109,7 @@
+@@ -104,6 +120,7 @@
  		conns:     make(map[flow]*tcpConn),
  		sockets:   make(map[netip.AddrPort]*udpSocket),
  	}
-+	s.refuseIPv6 = options.RefuseIPv6
++	s.refuseIPv6, s.refused, s.maxFlows = options.RefuseIPv6, options.Refused, options.MaxFlows
  	if t, ok := options.Tun.(segmenter); ok && t.Segments() {
  		s.segmenter = t
  		s.window = tcpLargeWindow
-@@ -117,6 +123,7 @@
+@@ -117,6 +134,8 @@
  	if handler != nil {
  		s.handle = handler.HandleConnection
  		s.udp = newUdpConnectionHandler(s.handle, s.writeUDP)
 +		s.udp.refusePacket = s.refuseUDP
++		s.udp.maxFlows = options.MaxFlows
  	}
  	return s, nil
  }
-@@ -148,6 +155,9 @@
+@@ -148,6 +167,9 @@
  	for _, u := range sockets {
  		u.queue.close()
  	}
@@ -3434,7 +4545,7 @@
  	return nil
  }
  
-@@ -229,6 +239,8 @@
+@@ -229,6 +251,8 @@
  		p.payload, p.rest = s.whole(p.payload, p.rest), 0
  	}
  	if p.fragment {
@@ -3443,16 +4554,58 @@
  		p, ok = s.fragments.add(p)
  	}
  	if !ok || verify && !p.verified() {
-@@ -325,7 +337,7 @@
+@@ -325,7 +349,11 @@
  	if c != nil && c.input(seg) {
  		return
  	}
 -	if seg.flags&(tcpSyn|tcpAck|tcpRst) != tcpSyn || s.handle == nil {
-+	if seg.flags&(tcpSyn|tcpAck|tcpRst) != tcpSyn || s.handle == nil || s.refuseIPv6 && p.dst.Is6() {
++	if seg.flags&(tcpSyn|tcpAck|tcpRst) != tcpSyn || s.handle == nil || s.refuseIPv6 && p.dst.Is6() ||
++		f.dst == s.refused || s.maxFlows > 0 && int(s.flows.Load()) >= s.maxFlows {
++		if seg.flags&(tcpSyn|tcpAck|tcpRst) == tcpSyn && f.dst == s.refused {
++			selfRefusals.Add(1)
++		}
  		if seg.flags&tcpRst == 0 {
  			s.refuse(f, seg)
  		}
-@@ -405,16 +417,63 @@
+@@ -336,6 +364,7 @@
+ 		return
+ 	}
+ 	c = newTCPConn(s, f)
++	c.counted = true
+ 	c.synchronize(seg)
+ 	s.mu.Lock()
+ 	if s.closed {
+@@ -345,12 +374,19 @@
+ 	s.conns[f] = c
+ 	s.mu.Unlock()
+ 	s.opening.Add(1)
++	s.flows.Add(1)
+ 	c.mu.Lock()
+ 	c.sendSyn()
+ 	c.arm(tcpTick)
+ 	c.mu.Unlock()
+ }
+ 
++// serve hands a connection over to the handler
++func (s *stack) serve(c *tcpConn) {
++	defer s.flows.Add(-1)
++	s.handle(c, c.dst)
++}
++
+ // refuse answers a segment of a connection that is not known with a reset
+ func (s *stack) refuse(f flow, seg segment) {
+ 	var b [ipv6HeaderSize + tcpHeaderSize]byte
+@@ -379,6 +415,9 @@
+ func (s *stack) remove(c *tcpConn) {
+ 	if !c.established {
+ 		s.opening.Add(-1)
++		if c.counted {
++			s.flows.Add(-1)
++		}
+ 	}
+ 	s.mu.Lock()
+ 	if s.conns[c.flow] == c {
+@@ -405,18 +444,68 @@
  		if socket == nil {
  			return
  		}
@@ -3468,6 +4621,8 @@
  	src := net.UDPDestination(net.IPAddress(p.src.AsSlice()), net.Port(binary.BigEndian.Uint16(u)))
  	if socket == nil {
 -		s.udp.HandlePacket(src, net.UDPDestination(net.IPAddress(p.dst.AsSlice()), net.Port(binary.BigEndian.Uint16(u[2:]))), b)
+-	} else if b.UDP = &src; !socket.queue.push(b) {
+-		b.Release()
 +		dst := net.UDPDestination(net.IPAddress(p.dst.AsSlice()), net.Port(binary.BigEndian.Uint16(u[2:])))
 +		// an outbound may refuse QUIC to 443 (see session.RejectUDP); then its headers are quoted to say so.
 +		// They are copied only for a new flow, and room keeps the others from allocating
@@ -3477,11 +4632,14 @@
 +			quote = append(append(room[:0], p.ip...), u[:udpHeaderSize]...)
 +		}
 +		s.udp.HandleRefusablePacket(src, dst, b, quote)
- 	} else if b.UDP = &src; !socket.queue.push(b) {
- 		b.Release()
++	} else {
++		from := src // on the heap only here: the flows of a tun of apps need no copy of it (Rantau)
++		if b.UDP = &from; !socket.queue.push(b) {
++			b.Release()
++		}
  	}
-+}
-+
+ }
+ 
 +// refuseUDP tells the system that a datagram from src to dst was refused, see unreachable
 +func (s *stack) refuseUDP(quote []byte, src net.Destination, dst net.Destination) error {
 +	srcIP, _ := netip.AddrFromSlice(src.Address.IP())
@@ -3514,9 +4672,29 @@
 +		return errors.New("failed to write a refusal").Base(err)
 +	}
 +	return nil
- }
- 
++}
++
  // writeUDP writes a packet with the payload from src to dst to the tun
+ func (s *stack) writeUDP(payload []byte, src net.Destination, dst net.Destination) error {
+ 	srcIP, _ := netip.AddrFromSlice(src.Address.IP())
+@@ -429,12 +518,15 @@
+ 	if !srcIP.IsValid() || srcIP.Is4() != dstIP.Is4() || len(payload) > math.MaxUint16-udpHeaderSize {
+ 		return errors.New("failed to write udp packet of ", len(payload), " bytes from ", src, " to ", dst)
+ 	}
+-	var b [ipv6HeaderSize + udpHeaderSize]byte
+-	n := putIPHeader(b[:], protoUDP, srcIP, dstIP)
++	r := headerRooms.Get().(*headerRoom)
++	defer headerRooms.Put(r)
++	b := r.b[:ipv6HeaderSize+udpHeaderSize]
++	n := putIPHeader(b, protoUDP, srcIP, dstIP)
+ 	u := b[n : n+udpHeaderSize]
+ 	binary.BigEndian.PutUint16(u, src.Port())
+ 	binary.BigEndian.PutUint16(u[2:], dst.Port())
+ 	binary.BigEndian.PutUint16(u[4:], uint16(udpHeaderSize+len(payload)))
++	u[6], u[7] = 0, 0 // the room was used before
+ 	check := transportChecksum(b[:n], protoUDP, u, payload)
+ 	if check == 0 {
+ 		// zero stands for no checksum
 --- /dev/null
 +++ b/proxy/tun/stack_close_test.go
 @@ -0,0 +1,64 @@
@@ -3586,7 +4764,7 @@
 +}
 --- /dev/null
 +++ b/proxy/tun/stack_refuse_test.go
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,346 @@
 +package tun
 +
 +import (
@@ -3594,6 +4772,8 @@
 +	"context"
 +	"encoding/binary"
 +	"net/netip"
++	"sync"
++	"sync/atomic"
 +	"testing"
 +	"time"
 +
@@ -3736,15 +4916,216 @@
 +	}
 +	p.silent(100 * time.Millisecond)
 +}
++
++// newBoundedStack is a stack with StackOptions.Refused and MaxFlows
++func newBoundedStack(t *testing.T, l *link, refused netip.AddrPort, maxFlows int, handle func(net.Conn, net.Destination)) {
++	t.Helper()
++	s, err := NewStack(context.Background(), StackOptions{Tun: l, MTU: testMTU, Refused: refused, MaxFlows: maxFlows}, connectionFunc(handle))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := s.Start(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		s.Close()
++		l.Close()
++	})
++}
++
++// A client's connection to its server that comes into the TUN, as the route that kept it out is gone, is reset at once.
++// Taken, it would be carried over another connection to the server, which comes in as well. Other ports of the server
++// and other addresses are taken
++func TestTheServerItselfIsRefused(t *testing.T) {
++	conns := make(chan accepted, 4)
++	server := netip.MustParseAddrPort("203.0.113.7:443")
++	p, l := newPeer(t, "172.19.0.2:41001", server.String())
++	newBoundedStack(t, l, server, 0, accept(conns))
++	before := SelfRefusals()
++	p.send(p.seq, tcpSyn, nil, nil)
++	if s := p.receive(); s.flags&tcpRst == 0 || s.ack != p.seq+1 {
++		t.Fatal("the server's SYN answered with flags ", s.flags, ", not a reset")
++	}
++	select {
++	case a := <-conns:
++		t.Fatal("handed over to ", a.dest)
++	case <-time.After(50 * time.Millisecond):
++	}
++	if n := SelfRefusals() - before; n != 1 {
++		t.Fatal("refusals counted: ", n)
++	}
++	for _, other := range []string{"203.0.113.7:80", "203.0.113.8:443"} {
++		p, l := newPeer(t, "172.19.0.2:41002", other)
++		newBoundedStack(t, l, server, 0, accept(conns))
++		p.connect(nil)
++		if a := take(t, conns); a.dest.NetAddr() != other {
++			t.Fatal(other, " handed over to ", a.dest)
++		}
++	}
++}
++
++// Whatever runs in circles through the TUN ends at MaxFlows: here every connection makes the next one, as in the loop
++// that Refused ends. A connection counts until its handler has returned, not only until the system has let it go
++func TestConnectionsEndAtMaxFlows(t *testing.T) {
++	const most = 8
++	l := newLink()
++	var peers sync.Map // by source port
++	var port atomic.Uint32
++	port.Store(42000)
++	open := func() {
++		n := uint16(port.Add(1))
++		p := &peer{t: t, l: l, sent: make(chan []byte, 16), src: netip.AddrPortFrom(netip.MustParseAddr("172.19.0.2"), n), dst: netip.MustParseAddrPort("198.51.100.10:443"), seq: 1000, window: 0xffff}
++		peers.Store(n, p)
++		p.send(p.seq, tcpSyn, nil, nil)
++	}
++	var running, highest, resets atomic.Int32
++	l.out = func(b []byte) {
++		packet, _ := parsePacket(b, 0)
++		to := binary.BigEndian.Uint16(packet.payload[2:])
++		v, _ := peers.Load(to)
++		p := v.(*peer)
++		if flags := packet.payload[13]; flags&tcpRst != 0 {
++			resets.Add(1)
++		} else if flags&tcpSyn != 0 {
++			p.ack = binary.BigEndian.Uint32(packet.payload[4:]) + 1
++			go p.send(p.seq+1, tcpAck, nil, nil)
++		}
++	}
++	release := make(chan struct{})
++	newBoundedStack(t, l, netip.AddrPort{}, most, func(net.Conn, net.Destination) {
++		if n := running.Add(1); n > highest.Load() {
++			highest.Store(n)
++		}
++		defer running.Add(-1)
++		open()
++		<-release
++	})
++	open()
++	for deadline := time.Now().Add(5 * time.Second); resets.Load() == 0; time.Sleep(time.Millisecond) {
++		if time.Now().After(deadline) || running.Load() > most {
++			t.Fatal(running.Load(), " connections at once, none refused, ", most, " allowed")
++		}
++	}
++	if highest.Load() != most {
++		t.Fatal(highest.Load(), " connections at once, not ", most)
++	}
++	close(release)
++	for deadline := time.Now().Add(5 * time.Second); running.Load() != 0; time.Sleep(time.Millisecond) {
++		if time.Now().After(deadline) {
++			t.Fatal("handlers left: ", running.Load())
++		}
++	}
++	// with room again a connection is taken again
++	before := port.Load()
++	open()
++	for deadline := time.Now().Add(5 * time.Second); port.Load() < before+2; time.Sleep(time.Millisecond) {
++		if time.Now().After(deadline) {
++			t.Fatal("no connection taken after the others ended")
++		}
++	}
++}
++
++// At MaxFlows a new UDP flow takes the room of the one that has been silent longest, at once: programs that ask many
++// places (BitTorrent's DHT) shut out neither a lookup nor a call. Flows whose handler does not return are as many again
++// at most, and then a datagram for a new flow is dropped
++func TestTheMostSilentUDPFlowMakesRoom(t *testing.T) {
++	l := newLink()
++	l.out = func([]byte) {}
++	type opened struct {
++		port  net.Port
++		ended chan struct{}
++	}
++	flows := make(chan opened, 16)
++	release := make(chan struct{})
++	newBoundedStack(t, l, netip.AddrPort{}, 3, func(conn net.Conn, dest net.Destination) {
++		o := opened{dest.Port, make(chan struct{})}
++		flows <- o
++		for {
++			if _, err := conn.Read(make([]byte, 2048)); err != nil {
++				break
++			}
++		}
++		conn.Close()
++		close(o.ended)
++		<-release
++	})
++	open := func(port uint16) opened {
++		t.Helper()
++		l.in <- udpPacket(netip.MustParseAddrPort("172.19.0.2:43100"), netip.AddrPortFrom(netip.MustParseAddr("198.51.100.10"), port), []byte("x"))
++		select {
++		case o := <-flows:
++			if o.port != net.Port(port) {
++				t.Fatal("flow to port ", o.port, ", not ", port)
++			}
++			return o
++		case <-time.After(5 * time.Second):
++			t.Fatal("no flow to port ", port)
++			return opened{}
++		}
++	}
++	ended := func(o opened) {
++		t.Helper()
++		select {
++		case <-o.ended:
++		case <-time.After(5 * time.Second):
++			t.Fatal("the flow to port ", o.port, " goes on")
++		}
++	}
++	first, second, third := open(3001), open(3002), open(3003)
++	l.in <- udpPacket(netip.MustParseAddrPort("172.19.0.2:43100"), netip.MustParseAddrPort("198.51.100.10:3001"), []byte("still in use"))
++	fourth := open(3004)
++	ended(second)
++	open(3005)
++	ended(third)
++	select {
++	case <-first.ended:
++		t.Fatal("a flow in use was ended before two silent ones")
++	default:
++	}
++	open(3006) // six handlers now, as none returns
++	ended(first)
++	// no more handlers, however often it is tried, and no flow is ended for one that is not taken
++	for port := uint16(3007); port < 3013; port++ {
++		l.in <- udpPacket(netip.MustParseAddrPort("172.19.0.2:43100"), netip.AddrPortFrom(netip.MustParseAddr("198.51.100.10"), port), []byte("x"))
++	}
++	select {
++	case o := <-flows:
++		t.Fatal("a seventh handler, for port ", o.port)
++	case <-fourth.ended:
++		t.Fatal("a flow was ended, and none taken for it")
++	case <-time.After(100 * time.Millisecond):
++	}
++	close(release)
++	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
++		l.in <- udpPacket(netip.MustParseAddrPort("172.19.0.2:43100"), netip.MustParseAddrPort("198.51.100.10:3020"), []byte("x"))
++		select {
++		case o := <-flows:
++			if o.port != 3020 {
++				t.Fatal("flow to port ", o.port)
++			}
++			return
++		default:
++			if time.Now().After(deadline) {
++				t.Fatal("no flow after the others returned")
++			}
++		}
++	}
++}
 --- /dev/null
 +++ b/proxy/tun/stack_startup.go
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,46 @@
 +package tun
 +
-+import "context"
++import (
++	"context"
++	"net/netip"
++	"sync/atomic"
++)
 +
 +type ipv6RefusalKey struct{}
 +type deferredStartupKey struct{}
++type tcpRefusalKey struct{}
++type maxFlowsKey struct{}
 +
 +// WithDeferredStartup keeps TUN packet reads paused until Handler.Activate is
 +// called after the core instance and its outbounds have started. The TUN is
@@ -3758,6 +5139,26 @@
 +// retain the normal IPv6 forwarding behavior. The setting is instance-local.
 +func WithIPv6Refusal(ctx context.Context) context.Context {
 +	return context.WithValue(ctx, ipv6RefusalKey{}, true)
++}
++
++// WithTCPRefusal asks this TUN instance to reset every TCP connection to address at once. A client whose own
++// connections to its server stay out of the TUN by a route only needs it: when that route goes (the Wi-Fi was turned
++// off) and those of the TUN stay, each of its connections would come in here as one of an app and be given
++// a connection to the server, which comes in here in turn. The setting is instance-local.
++func WithTCPRefusal(ctx context.Context, address netip.AddrPort) context.Context {
++	return context.WithValue(ctx, tcpRefusalKey{}, address)
++}
++
++var selfRefusals atomic.Int64
++
++// SelfRefusals counts the connections that WithTCPRefusal turned away, for this process. While it grows, a client that
++// cannot reach its server is told so by its own TUN: the way to the server is missing, not the server.
++func SelfRefusals() int64 { return selfRefusals.Load() }
++
++// WithMaxFlows bounds how many TCP connections, and how many UDP flows, of this TUN instance are open at once
++// (StackOptions.MaxFlows). The setting is instance-local.
++func WithMaxFlows(ctx context.Context, n int) context.Context {
++	return context.WithValue(ctx, maxFlowsKey{}, n)
 +}
 --- /dev/null
 +++ b/proxy/tun/stack_startup_test.go
@@ -3944,7 +5345,7 @@
  	// tcpLinger is how long a closed connection waits for the system to close its side
  	tcpLinger = 30 * time.Second
  )
-@@ -206,6 +209,11 @@
+@@ -206,11 +209,18 @@
  
  	timer *time.Timer
  	armed bool
@@ -3956,19 +5357,59 @@
  	// stalled counts ticks without an acknowledgment of what waits for one
  	stalled, retransmitTicks, retransmits int
  	// lostTicks counts the ticks since the timer sent again the first time since something was acknowledged
-@@ -623,6 +631,11 @@
+ 	lostTicks int
+ 	lingered  bool
++	// counted is set if the other side opened it: it is one of stack.flows
++	counted bool
+ }
+ 
+ func newTCPConn(s *stack, f flow) *tcpConn {
+@@ -359,10 +369,21 @@
+ 	_ = c.stack.tun.WritePacket(h, payload)
+ }
+ 
++// headerRoom is where the headers of a packet are put together before it is written to the tun, and the parts of
++// its payload. Kept in headerRooms: on the stack it would be on the heap, one allocation for each segment and each
++// datagram, since what a Tun does with them is not known (Rantau, 2026-12-10). A Tun keeps nothing of them
++type headerRoom struct {
++	b     [ipv6HeaderSize + tcpHeaderSize + 40]byte
++	parts [tcpParts][]byte
++}
++
++var headerRooms = sync.Pool{New: func() any { return new(headerRoom) }}
++
+ // send writes a segment to the tun. c.mu is held
+ func (c *tcpConn) send(seq uint32, flags byte, options, payload []byte) {
+-	var b [ipv6HeaderSize + tcpHeaderSize + 40]byte
+-	c.write(b[:c.header(b[:], seq, flags, options, len(payload))], payload)
++	r := headerRooms.Get().(*headerRoom)
++	c.write(r.b[:c.header(r.b[:], seq, flags, options, len(payload))], payload)
++	headerRooms.Put(r)
+ }
+ 
+ // sendSyn sends the answer to the SYN of the other side, or the SYN of a connection that is opened from here
+@@ -518,7 +539,7 @@
+ 			c.clocked()
+ 		}
+ 		c.stack.opening.Add(-1)
+-		go c.stack.handle(c, c.dst)
++		go c.stack.serve(c)
+ 	} else {
+ 		c.acknowledge(s)
+ 	}
+@@ -622,6 +643,11 @@
+ 	}
  	if c.blocked && (c.sndUna == c.sndNxt || c.space() >= enough) {
  		c.writable.Broadcast()
- 	}
++	}
 +	if acked != 0 && c.armed && !c.probing && c.sndUna == c.sndNxt && c.rcvAcked == c.rcvNxt && !c.blocked && !c.closed {
 +		// all of it arrived and nothing waits for a tick: the one armed when it was sent would only wake for nothing
 +		c.timer.Stop()
 +		c.armed = false
-+	}
+ 	}
  }
  
- // clocked takes the time since timedAt as how long an acknowledgment takes. The next ones are waited for as long
-@@ -955,12 +968,13 @@
+@@ -955,12 +981,13 @@
  	}
  }
  
@@ -3985,7 +5426,7 @@
  	if c.timer == nil {
  		c.timer = time.AfterFunc(d, c.tick)
  	} else {
-@@ -1015,11 +1029,19 @@
+@@ -1015,11 +1042,19 @@
  		}
  		c.arm(tcpTick)
  	case c.blocked:
@@ -4008,7 +5449,25 @@
  	case c.closed:
  		if c.lingered {
  			c.reset()
-@@ -1155,6 +1177,9 @@
+@@ -1136,10 +1171,14 @@
+ 	c.sndQueue = append(c.sndQueue, mb...)
+ 	c.writing = len(mb)
+ 	// a segment is one part of a Buffer, or as much as there is to send if the tun splits it by itself
+-	var room [tcpParts][]byte
+-	parts := room[:0:1]
++	r := headerRooms.Get().(*headerRoom)
++	defer func() {
++		r.parts = [tcpParts][]byte{} // nothing of the buffers is kept
++		headerRooms.Put(r)
++	}()
++	parts := r.parts[:0:1]
+ 	if c.stack.segmenter != nil {
+-		parts = room[:0]
++		parts = r.parts[:0]
+ 	}
+ 	for end := c.sndNxt + size; c.sndNxt != end; {
+ 		// not a part of a segment when all of it can go later, with what is acknowledged by then
+@@ -1155,6 +1194,9 @@
  		if c.err != nil {
  			break
  		}
@@ -4018,6 +5477,16 @@
  		// the mss may have become smaller while the last segment was written
  		most := min(c.mss, int(c.space()))
  		if c.stack.segmenter != nil {
+@@ -1169,8 +1211,7 @@
+ 		if c.sndNxt+uint32(n) == end {
+ 			flags |= tcpPsh
+ 		}
+-		var b [ipv6HeaderSize + tcpHeaderSize + tcpStamps]byte
+-		h := b[:c.header(b[:], c.sndNxt, flags, nil, n)]
++		h := r.b[:c.header(r.b[:], c.sndNxt, flags, nil, n)]
+ 		if c.sndUna == c.sndNxt {
+ 			// the ticks without an acknowledgment are counted from the first segment that waits for one
+ 			c.stalled = 0
 --- a/proxy/tun/tun_android.go
 +++ b/proxy/tun/tun_android.go
 @@ -27,7 +27,7 @@
@@ -4028,6 +5497,40 @@
 +		// not closed: the descriptor stays with the application, also when it cannot be used
  		return nil, err
  	}
+ 
+--- a/proxy/tun/tun_darwin.go
++++ b/proxy/tun/tun_darwin.go
+@@ -15,7 +15,7 @@
+ 	"time"
+ 	"unsafe"
+ 
+-	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/bytespool"
+ 	xerrors "github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/platform"
+ 	"golang.org/x/net/route"
+@@ -280,14 +280,15 @@
+ 		return xerrors.New("not an ip packet")
+ 	}
+ 
+-	// request memory to write from reusable buffer pool
+-	b := buf.NewWithSize(int32(utunHeaderSize + len(header) + len(payload)))
+-	defer b.Release()
+-	b.Extend(utunHeaderSize)[3] = family
+-	_, _ = b.Write(header)
+-	_, _ = b.Write(payload)
++	// request memory to write from reusable buffer pool (the bytes alone: a Buffer would be one allocation for
++	// each packet, Rantau)
++	size := utunHeaderSize + len(header) + len(payload)
++	b := bytespool.Alloc(int32(size))
++	defer bytespool.Free(b)
++	b[0], b[1], b[2], b[3] = 0, 0, 0, family
++	copy(b[utunHeaderSize+copy(b[utunHeaderSize:], header):], payload)
+ 
+-	_, err := t.tunFile.Write(b.Bytes())
++	_, err := t.tunFile.Write(b[:size])
+ 	return err
+ }
  
 --- /dev/null
 +++ b/proxy/tun/udp_buffer_test.go
@@ -4422,7 +5925,7 @@
  	"time"
  
  	"github.com/xtls/xray-core/common/buf"
-@@ -11,19 +13,31 @@
+@@ -11,19 +13,36 @@
  	"github.com/xtls/xray-core/common/net"
  )
  
@@ -4447,6 +5950,11 @@
 +	// refusePacket tells the system that what src sent to dst was refused, quoting the headers of a datagram
 +	// of the flow. Without it nothing is told
 +	refusePacket func(quote []byte, src net.Destination, dst net.Destination) error
++	// maxFlows is StackOptions.MaxFlows, running how many flows handleConnection has, and opened how many there ever
++	// were: what each of them notes of it when a packet passes (udpConn.passed) tells which has been silent longest
++	maxFlows int
++	running  atomic.Int32
++	opened   atomic.Uint64
  }
  
  func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Destination), writePacket func(data []byte, src net.Destination, dst net.Destination) error) *udpConnectionHandler {
@@ -4456,7 +5964,7 @@
  		handleConnection: handleConnection,
  		writePacket:      writePacket,
  	}
-@@ -31,13 +45,21 @@
+@@ -31,14 +50,23 @@
  	return handler
  }
  
@@ -4479,9 +5987,11 @@
 -	conn, found := u.udpConns[src]
 +	conn, found := u.udpConns[flow]
  	if found {
++		conn.used()
  		if !conn.queue.push(data) {
  			errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full")
-@@ -51,10 +73,21 @@
+ 			data.Release()
+@@ -51,12 +79,39 @@
  	u.Lock()
  	defer u.Unlock()
  
@@ -4491,6 +6001,17 @@
 +		return
 +	}
 +	conn, found = u.udpConns[flow]
++	if !found && u.maxFlows > 0 {
++		// the handler of an ended flow needs a moment: as many again may be about to return, and no more. No flow is ended
++		// for one that is not taken
++		if int(u.running.Load()) >= 2*u.maxFlows {
++			data.Release()
++			return
++		}
++		if len(u.udpConns) >= u.maxFlows {
++			u.endSilent()
++		}
++	}
  	if !found {
  		conn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), src: src, dst: dst}
 -		u.udpConns[src] = conn
@@ -4502,13 +6023,35 @@
 +			udp443Attempts.Add(1)
 +		}
 +		u.udpConns[flow] = conn
++		conn.passed.Store(2 * u.opened.Add(1))
  
- 		go u.handleConnection(conn, dst)
+-		go u.handleConnection(conn, dst)
++		u.running.Add(1)
++		go func() {
++			defer u.running.Add(-1)
++			u.handleConnection(conn, dst)
++		}()
  	}
-@@ -66,11 +99,26 @@
+ 
+ 	// queue the packet for the reader of the connection, or discard it
+@@ -66,11 +121,40 @@
  	}
  }
  
++// endSilent ends the flow without a packet for longest, to make room for another. u is locked
++func (u *udpConnectionHandler) endSilent() {
++	var silent *udpConn
++	for _, conn := range u.udpConns {
++		if silent == nil || conn.passed.Load() < silent.passed.Load() {
++			silent = conn
++		}
++	}
++	if silent != nil {
++		delete(u.udpConns, udpFlow{src: silent.src, dst: silent.dst})
++		silent.queue.close()
++	}
++}
++
 +// closeAll ends every flow when the stack closes: no packet comes for them any more, and a flow left waiting for
 +// one would keep its connection, and through its context the dispatcher and the whole closed instance, until the
 +// idle timeout (Xray's own process ends with its instance; an app that restarts the instance would collect them)
@@ -4535,14 +6078,20 @@
  		conn.queue.close()
  	}
  	u.Unlock()
-@@ -83,6 +131,30 @@
+@@ -83,8 +167,38 @@
  	queue *packetQueue
  	src   net.Destination
  	dst   net.Destination
 +	// quote is the IP and UDP headers of the first datagram, for RejectUDP; nil if the flow is not refused that way
 +	quote      []byte
 +	rejectOnce sync.Once
-+}
++	// passed is twice udpConnectionHandler.opened when the last packet passed, either way, and one more
++	// if that was after the first: the flow was used after the newest one was opened
++	passed atomic.Uint64
+ }
+ 
++// used notes that a packet passes, cheaper than a look at the clock
++func (c *udpConn) used() { c.passed.Store(2*c.handler.opened.Load() + 1) }
 +
 +var udp443Attempts, rejectedUDP443 atomic.Int64
 +
@@ -4563,12 +6112,22 @@
 +			rejectedUDP443.Add(1)
 +		}
 +	})
++}
++
+ func (c *udpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
+ 	b, ok := c.queue.pop()
+ 	if !ok {
+@@ -108,6 +222,7 @@
  }
  
- func (c *udpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
+ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	c.used()
+ 	for i, b := range mb {
+ 		dst := c.dst
+ 		if b.UDP != nil {
 --- /dev/null
 +++ b/proxy/vless/outbound/dial_observer.go
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,35 @@
 +package outbound
 +
 +import (
@@ -4601,11 +6160,12 @@
 +	if observe := dialObserver.Load(); observe != nil {
 +		(*observe)(ctx, err)
 +	}
++	watchLargeTransfers(conn)
 +	return conn, err
 +}
 --- /dev/null
 +++ b/proxy/vless/outbound/dial_observer_test.go
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,84 @@
 +package outbound
 +
 +import (
@@ -4671,8 +6231,10 @@
 +	}
 +	process(true)
 +	process(false)
-+	eventually(t, func() bool { return count(seen{reserve: true}) == 2 })
-+	if count(seen{health: true}) != 1 || count(seen{}) != 1 || int(d.fresh.Load()+d.reserve.Load()) != 4 {
++	// Three dials for a request and two spares. The request may have gone on with a spare before its own dial ended, or
++	// found one ready and left the third dial to the reserve (preconnectPool.Dial): wait for all three.
++	eventually(t, func() bool { return count(seen{reserve: true})+count(seen{}) == 3 })
++	if count(seen{health: true}) != 1 || int(d.fresh.Load()+d.reserve.Load()) != 4 {
 +		t.Fatalf("observed %v for fresh=%d reserve=%d", dials, d.fresh.Load(), d.reserve.Load())
 +	}
 +
@@ -4808,6 +6370,134 @@
 +	return nil
 +}
 +func (c *collect) Close() error { return nil }
+--- /dev/null
++++ b/proxy/vless/outbound/large_transfers.go
+@@ -0,0 +1,49 @@
++package outbound
++
++import (
++	"sync/atomic"
++
++	"github.com/xtls/xray-core/features/stats"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// The Rantau engine tells a route on which only small answers arrive from one that works slowly (its frozen.go). For that
++// it must know whether anything large is moving through the server at all.
++
++// LargeTransfer is how much a connection to a VLESS server carries one way, in the VLESS stream's bytes, before what
++// follows counts as part of a large transfer. Filters that cut a connection do it after 16 to 20 KB on the wire, of which
++// the stream is what the TLS or REALITY handshake left over.
++const LargeTransfer = 20 << 10
++
++var largeTransfers atomic.Int64
++
++// LargeTransferBytes is what this process's connections to VLESS servers carried beyond their first LargeTransfer bytes
++// each way, since it started: unchanged, no connection moved more than that meanwhile. Only an outbound with byte
++// counters (its policy's statsOutboundUplink and statsOutboundDownlink) is counted.
++func LargeTransferBytes() int64 { return largeTransfers.Load() }
++
++// largeTransferCounter is one connection's counter for one way: the outbound's, and how much of it was this connection's.
++type largeTransferCounter struct {
++	stats.Counter
++	carried atomic.Int64
++}
++
++func (c *largeTransferCounter) Add(delta int64) int64 {
++	if delta > 0 && c.carried.Add(delta) > LargeTransfer {
++		largeTransfers.Add(delta)
++	}
++	return c.Counter.Add(delta)
++}
++
++func watchLargeTransfers(conn stat.Connection) {
++	counted, ok := conn.(*stat.CounterConnection)
++	if !ok {
++		return
++	}
++	if counted.ReadCounter != nil {
++		counted.ReadCounter = &largeTransferCounter{Counter: counted.ReadCounter}
++	}
++	if counted.WriteCounter != nil {
++		counted.WriteCounter = &largeTransferCounter{Counter: counted.WriteCounter}
++	}
++}
+--- /dev/null
++++ b/proxy/vless/outbound/large_transfers_test.go
+@@ -0,0 +1,73 @@
++package outbound
++
++import (
++	"net"
++	"sync/atomic"
++	"testing"
++
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++type testCounter struct{ total atomic.Int64 }
++
++func (c *testCounter) Value() int64          { return c.total.Load() }
++func (c *testCounter) Set(value int64) int64 { return c.total.Swap(value) }
++func (c *testCounter) Add(delta int64) int64 { return c.total.Add(delta) }
++
++// Only what a connection carries beyond its first LargeTransfer bytes one way counts as large; the outbound's own counters see all of it.
++func TestLargeTransfersAreCountedPerConnectionAndWay(t *testing.T) {
++	up, down := new(testCounter), new(testCounter)
++	open := func() (*stat.CounterConnection, net.Conn) {
++		near, far := net.Pipe()
++		t.Cleanup(func() { near.Close(); far.Close() })
++		conn := &stat.CounterConnection{Connection: near, ReadCounter: down, WriteCounter: up}
++		watchLargeTransfers(conn)
++		return conn, far
++	}
++	get := func(conn *stat.CounterConnection, far net.Conn, size int) {
++		go far.Write(make([]byte, size))
++		buffer := make([]byte, 1000)
++		for size > 0 {
++			n, err := conn.Read(buffer)
++			if err != nil {
++				t.Fatal(err)
++			}
++			size -= n
++		}
++	}
++	before := LargeTransferBytes()
++	first, firstFar := open()
++	for i := 0; i < 30; i++ { // thirty connections stopped there: nothing large, however much it is together
++		conn, far := open()
++		get(conn, far, LargeTransfer)
++	}
++	get(first, firstFar, LargeTransfer)
++	if moved := LargeTransferBytes() - before; moved != 0 {
++		t.Fatalf("%d bytes counted as large", moved)
++	}
++	get(first, firstFar, 1)
++	if moved := LargeTransferBytes() - before; moved != 1 {
++		t.Fatalf("one byte too many counted as %d", moved)
++	}
++	// The other way has its own.
++	go func() {
++		buffer := make([]byte, 4096)
++		for {
++			if _, err := firstFar.Read(buffer); err != nil {
++				return
++			}
++		}
++	}()
++	first.Write(make([]byte, LargeTransfer))
++	if moved := LargeTransferBytes() - before; moved != 1 {
++		t.Fatalf("%d", moved)
++	}
++	first.Write(make([]byte, 5))
++	if moved := LargeTransferBytes() - before; moved != 6 {
++		t.Fatalf("%d", moved)
++	}
++	if down.Value() != 31*LargeTransfer+1 || up.Value() != LargeTransfer+5 {
++		t.Fatalf("the outbound's counters: %d down, %d up", down.Value(), up.Value())
++	}
++	watchLargeTransfers(&stat.CounterConnection{}) // no counters: nothing to watch
++}
 --- a/proxy/vless/outbound/outbound.go
 +++ b/proxy/vless/outbound/outbound.go
 @@ -15,7 +15,6 @@
@@ -4861,7 +6551,7 @@
  	}
  	if h.reverse != nil {
  		return h.reverse.Close()
-@@ -152,44 +154,24 @@
+@@ -152,56 +154,42 @@
  	ob.Name = "vless"
  
  	rec := h.server
@@ -4904,19 +6594,32 @@
 -			}
 -			connTime.Conn.Close()
 -		}
-+		// A spare is optional: never queue a real request behind background dialing.
++		// A spare is optional: a real request never waits for one instead of dialing (dialRequest below takes
++		// whichever is ready first).
 +		conn = h.takePreconnect(ctx, dialer)
  	}
  
  	if conn == nil {
++		var closed error
  		if err := retry.ExponentialBackoff(5, 200).On(func() error {
  			var err error
 -			conn, err = dialer.Dial(ctx, rec.Destination)
-+			conn, err = h.dialServer(ctx, dialer)
- 			if err != nil {
- 				return err
+-			if err != nil {
+-				return err
++			conn, err = h.dialRequest(ctx, dialer)
++			if err == errPreconnectClosed {
++				closed = err // no more tries
++				return nil
  			}
-@@ -201,7 +183,7 @@
+-			return nil
++			return err
+ 		}); err != nil {
+ 			return errors.New("failed to find an available destination").Base(err)
+ 		}
++		if closed != nil {
++			return closed
++		}
+ 	}
  	defer conn.Close()
  
  	iConn := stat.TryUnwrapStatsConn(conn)
@@ -4925,17 +6628,35 @@
  	errors.LogInfo(ctx, "tunneling request to ", target, " via ", rec.Destination.NetAddr())
  
  	if h.encryption != nil {
-@@ -296,6 +278,9 @@
+@@ -295,7 +283,10 @@
+ 		if newCancel != nil {
  			newCancel()
  		}
- 	}, sessionPolicy.Timeouts.ConnectionIdle)
+-	}, sessionPolicy.Timeouts.ConnectionIdle)
++	}, sessionPolicy.Timeouts.Idle(target.Network))
 +	// The connection's idle timer ends with it, as in proxy/dns: left running, it woke the process once more a
 +	// second after every connection had closed, only to end what had already ended (Rantau, 2026-12-09).
 +	defer timer.SetTimeout(0)
  
  	clientReader := link.Reader // .(*pipe.Reader)
  	clientWriter := link.Writer // .(*pipe.Writer)
-@@ -475,3 +460,8 @@
+@@ -387,11 +378,13 @@
+ 			}
+ 		}
+ 
++		downWriter := &roomWriter{Writer: clientWriter, conn: conn, left: roomAfter}
++		defer downWriter.done()
+ 		if requestAddons.Flow == vless.XRV {
+-			err = encoding.XtlsRead(serverReader, clientWriter, timer, conn, trafficState, false, ctx)
++			err = encoding.XtlsRead(serverReader, downWriter, timer, conn, trafficState, false, ctx)
+ 		} else {
+ 			// from serverReader.ReadMultiBuffer to clientWriter.WriteMultiBuffer
+-			err = buf.Copy(serverReader, clientWriter, buf.UpdateActivity(timer))
++			err = buf.Copy(serverReader, downWriter, buf.UpdateActivity(timer))
+ 		}
+ 
+ 		if err != nil {
+@@ -475,3 +468,8 @@
  func (r *Reverse) Close() error {
  	return r.monitorTask.Close()
  }
@@ -4946,7 +6667,7 @@
 +}
 --- /dev/null
 +++ b/proxy/vless/outbound/preconnect.go
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,873 @@
 +package outbound
 +
 +import (
@@ -4955,6 +6676,7 @@
 +	"fmt"
 +	"math/rand/v2"
 +	"net"
++	"slices"
 +	"sync"
 +	"sync/atomic"
 +	"time"
@@ -4974,6 +6696,25 @@
 +	preconnectMax         = 2
 +	preconnectDialTimeout = 3 * time.Second
 +	preconnectBackoff     = 250 * time.Millisecond
++	// preconnectOwnLimit is how long a request's own dial that was left to the reserve may take in all. Past
++	// preconnectDialTimeout it has no place in the reserve any more, but it goes on: breaking it off would show as a
++	// handshake that stops in the middle. One second less than Xray's own limit for a TCP connect, so that it never
++	// ends as a failed dial, which the engine would take for a server that does not answer (dial_alarm.go).
++	preconnectOwnLimit = 15 * time.Second
++	// preconnectSettle after the last network change the reserve is dialed for the requests that still wait for a dial
++	// through the old network (rescueLocked): Android reports one change several times within some milliseconds, and
++	// what was only reported, not lost, has mostly landed by then.
++	preconnectSettle = 500 * time.Millisecond
++	// Rescue rounds that bring nothing are preconnectRescueGap apart, then twice that, up to preconnectRescueRare, however
++	// often the network is reported in between, and all but the first are one dial. A connection through the new network
++	// starts afresh, and so does a report preconnectRescueForget after the last round.
++	preconnectRescueGap    = 500 * time.Millisecond
++	preconnectRescueRare   = 8 * time.Second
++	preconnectRescueForget = 10 * time.Second
++	// How long after its lookup an announced request may still come (Expect).
++	preconnectExpectFor = 3 * time.Second
++	// The most spares, ready or being dialed, for announced requests.
++	preconnectBurstMax = 8
 +)
 +
 +// Servers close a connection that sends no VLESS request within their handshake
@@ -4986,7 +6727,7 @@
 +	warm           time.Duration // >0: replace an expiring spare while the last real request is this recent
 +}
 +
-+var preconnectHits, preconnectMisses, preconnectDials, preconnectStale atomic.Int64
++var preconnectHits, preconnectMisses, preconnectDials, preconnectStale, preconnectRaced atomic.Int64
 +
 +// Aggregate process-lifetime counters, without browsing destinations or payloads.
 +func PreconnectHits() int64   { return preconnectHits.Load() }
@@ -4995,6 +6736,10 @@
 +
 +// PreconnectStale counts spares found closed by the server when a request wanted them.
 +func PreconnectStale() int64 { return preconnectStale.Load() }
++
++// PreconnectRaced counts the misses that did not wait for their own dial after all: another connection was ready first
++// (preconnectPool.Dial).
++func PreconnectRaced() int64 { return preconnectRaced.Load() }
 +
 +// PreconnectPolicy names this build's reserve policy for logs, e.g. "trial 20s-40s check 2ms warm 0s".
 +func PreconnectPolicy() string {
@@ -5025,6 +6770,17 @@
 +	wg          sync.WaitGroup
 +	// path counts DropPreconnects: a spare whose dial began before the last drop went through the old network.
 +	path uint64
++	// waiting are the requests whose own dial is under way, the oldest first (Dial).
++	waiting []*preconnectWaiter
++	settle  time.Duration // preconnectSettle
++	rescue  *time.Timer   // the next dials for requests waiting on an old path (rescueLocked); nil before the first
++	// The last round of those dials, if it has brought nothing yet, and how long the next one keeps off (else 0).
++	rescued   time.Time
++	rescueGap time.Duration
++	// expected are the requests announced and not yet here, each by when it was announced, the oldest first (Expect).
++	expected []time.Time
++	// dialTime is how long a dial takes on this network, a moving average; 0 before the first one has landed.
++	dialTime time.Duration
 +}
 +
 +// pools are the open reserves, for DropPreconnects.
@@ -5054,6 +6810,10 @@
 +	p.mu.Lock()
 +	defer p.mu.Unlock()
 +	p.path++
++	// The old path's dials no longer count: one left waiting there would hold a refill back for up to dialTimeout, just
++	// when the new network's first requests want the spares. They finish or time out by themselves and are closed then
++	// (landed): on a network that only changed its report, breaking them off would show as cut handshakes.
++	p.inFlight = 0
 +	for _, spare := range p.ready {
 +		spare.timer.Stop()
 +		discardPreconnect(spare.conn)
@@ -5061,6 +6821,51 @@
 +	p.ready = nil
 +	p.failures = 0
 +	p.nextTry = time.Time{}
++	p.expected, p.dialTime = nil, 0
++	p.releaseLocked()
++	if time.Since(p.rescued) > preconnectRescueForget {
++		p.rescueGap = 0
++	}
++	p.rescueLocked(p.settle)
++}
++
++// rescueLocked arranges dials in wait for the requests whose own dial goes through a network that is gone (Dial): as
++// many as there are such requests, up to the limit, and again when they fail (landed) or the network is reported once
++// more, but ever more rarely while nothing lands (preconnectRescueGap): a network that flaps must not cost a round of
++// dials at every report. They would otherwise sit out their dial, up to 16 s, unless another request came along. mu is
++// held.
++func (p *preconnectPool) rescueLocked(wait time.Duration) {
++	if p.rescue != nil {
++		p.rescue.Stop()
++	}
++	if p.closed || p.strandedLocked() == 0 {
++		return
++	}
++	p.rescue = time.AfterFunc(max(wait, p.rescueGap-time.Since(p.rescued)), func() {
++		p.mu.Lock()
++		defer p.mu.Unlock()
++		if p.closed {
++			return
++		}
++		now, want, before := time.Now(), p.strandedLocked(), p.inFlight
++		if p.rescueGap > 0 {
++			want = min(want, 1) // the last round brought nothing: one is enough to see whether this network works
++		}
++		if p.dialLocked(now, min(want, p.limit)); p.inFlight > before {
++			p.rescued = now
++			p.rescueGap = min(max(preconnectRescueGap, 2*p.rescueGap), preconnectRescueRare)
++		}
++	})
++}
++
++// strandedLocked counts the requests waiting for a dial through an old network. mu is held.
++func (p *preconnectPool) strandedLocked() (n int) {
++	for _, w := range p.waiting {
++		if w.path != p.path {
++			n++
++		}
++	}
++	return n
 +}
 +
 +func newPreconnectPool(limit int, dial func(context.Context) (stat.Connection, error)) *preconnectPool {
@@ -5068,7 +6873,7 @@
 +		limit = preconnectMax
 +	}
 +	ctx, cancel := context.WithCancel(context.Background())
-+	p := &preconnectPool{ctx: ctx, cancel: cancel, dial: dial, limit: limit, policy: preconnectBuildPolicy, dialTimeout: preconnectDialTimeout}
++	p := &preconnectPool{ctx: ctx, cancel: cancel, dial: dial, limit: limit, policy: preconnectBuildPolicy, dialTimeout: preconnectDialTimeout, settle: preconnectSettle}
 +	pools.Lock()
 +	if pools.open == nil {
 +		pools.open = map[*preconnectPool]struct{}{}
@@ -5102,14 +6907,21 @@
 +			preconnectMisses.Add(1)
 +			return nil
 +		}
-+		if p.policy.check > 0 && !preconnectAlive(spare.conn, p.policy.check) {
-+			preconnectStale.Add(1)
-+			discardPreconnect(spare.conn)
-+			continue
++		if p.usable(spare) {
++			preconnectHits.Add(1)
++			return spare.conn
 +		}
-+		preconnectHits.Add(1)
-+		return spare.conn
 +	}
++}
++
++// usable is the check before a spare taken off the reserve carries a request; one the server closed is discarded.
++func (p *preconnectPool) usable(spare *preconnectSpare) bool {
++	if p.policy.check > 0 && !preconnectAlive(spare.conn, p.policy.check) {
++		preconnectStale.Add(1)
++		discardPreconnect(spare.conn)
++		return false
++	}
++	return true
 +}
 +
 +// pop removes the first unexpired spare (nil when there is none) and, once per
@@ -5121,37 +6933,147 @@
 +		return nil, false
 +	}
 +	now := time.Now()
++	spare = p.freshLocked(now)
++	if demand {
++		p.lastDemand = now
++		if spare != nil {
++			p.arrivedLocked(now)
++		}
++		p.refillLocked(now)
++	}
++	return spare, true
++}
++
++// freshLocked takes the first unexpired spare off the reserve (nil when there is none). mu is held.
++func (p *preconnectPool) freshLocked(now time.Time) *preconnectSpare {
 +	for len(p.ready) > 0 {
 +		s := p.ready[0]
 +		p.ready = p.ready[1:]
 +		s.timer.Stop()
 +		if spareFresh(now, s.expires) {
-+			spare = s
-+			break
++			return s
 +		}
 +		discardPreconnect(s.conn)
 +	}
-+	if demand {
-+		p.lastDemand = now
-+		p.refillLocked(now)
-+	}
-+	return spare, true
++	return nil
 +}
 +
 +// refillLocked starts dials up to the limit. The spares started together share one lifetime,
 +// drawn at random as before, so they close within the same moment: on a phone that is one
 +// radio wake for both closes instead of two (2026-11-20 battery pass). The lifetime still
 +// differs from one refill to the next.
-+func (p *preconnectPool) refillLocked(now time.Time) {
-+	if now.Before(p.nextTry) || len(p.ready)+p.inFlight >= p.limit {
++func (p *preconnectPool) refillLocked(now time.Time) { p.dialLocked(now, p.limit) }
++
++// dialLocked starts dials until there are want spares, ready or being dialed.
++func (p *preconnectPool) dialLocked(now time.Time, want int) {
++	if now.Before(p.nextTry) || p.spareLocked() >= want {
 +		return
 +	}
 +	life := p.lifetime()
-+	for len(p.ready)+p.inFlight < p.limit {
-+		p.inFlight++
-+		p.wg.Add(1)
-+		go p.fill(life, p.path)
++	for p.spareLocked() < want {
++		p.fillLocked(life)
 +	}
++}
++
++// fillLocked starts one dial of the reserve. mu is held.
++func (p *preconnectPool) fillLocked(life time.Duration) {
++	p.inFlight++
++	p.wg.Add(1)
++	go p.fill(life, p.path)
++}
++
++// spareLocked counts the reserve's connections, ready or being dialed, but for the ones that requests hold on for
++// (Dial). mu is held.
++func (p *preconnectPool) spareLocked() int {
++	n := len(p.ready) + p.inFlight
++	for _, w := range p.waiting {
++		if w.holds {
++			n--
++		}
++	}
++	return n
++}
++
++// Expect announces a request: the name it is for was just asked of a resolver behind the server, so the request comes
++// about one round trip later. Its connection is dialed now and has that round trip less to go by then. A page that asks
++// for many names at once has its connections under way together, not two at a time.
++//
++// It opens no more connections than before: a spare that is there or on its way already serves the first announced
++// requests, and a request that was announced holds on for the dial that was started for it instead of making its own
++// (Dial). An answer that leads to no request (a name asked in advance, one that does not exist) leaves a spare behind,
++// with a spare's lifetime.
++func (p *preconnectPool) Expect() {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	now := time.Now()
++	p.forgetLocked(now)
++	if p.closed {
++		return
++	}
++	p.expected = append(p.expected, now)
++	p.dialLocked(now, min(len(p.expected), preconnectBurstMax))
++}
++
++// forgetLocked drops the announced requests that did not come. mu is held.
++func (p *preconnectPool) forgetLocked(now time.Time) {
++	for len(p.expected) > 0 && now.Sub(p.expected[0]) > preconnectExpectFor {
++		p.expected = p.expected[1:]
++	}
++}
++
++// arrivedLocked takes the oldest announced request off the list for one that is here, and tells when it was announced
++// (zero when none was). Which name a request is for does not matter: the connections are alike. mu is held.
++func (p *preconnectPool) arrivedLocked(now time.Time) (since time.Time) {
++	if p.forgetLocked(now); len(p.expected) > 0 {
++		since = p.expected[0]
++		p.expected = p.expected[1:]
++	}
++	return since
++}
++
++// tookLocked notes how long a dial took. One that was held up (a lost packet) counts as twice the usual at most. mu is
++// held.
++func (p *preconnectPool) tookLocked(d time.Duration) {
++	if p.dialTime == 0 {
++		p.dialTime = d
++		return
++	}
++	p.dialTime += (min(d, 2*p.dialTime) - p.dialTime) / 4
++}
++
++// releaseLocked lets requests that hold on for a dial of the reserve make their own, the newest first, until as many
++// hold on as there are such dials: one of them failed, or the network changed. mu is held.
++func (p *preconnectPool) releaseLocked() {
++	short := -p.spareLocked()
++	for i := len(p.waiting) - 1; i >= 0 && short > 0; i-- {
++		if w := p.waiting[i]; w.holds {
++			w.holds = false
++			close(w.start)
++			short--
++		}
++	}
++}
++
++// Prefill starts the dials a request would start (up to the limit, nothing when the reserve is full, after Close or
++// inside the cooldown after failures), without a request. The spares are the same as any: the same number, look and
++// lifetime, and none is replaced when it expires unused. Spares too old for a request (made before the device slept,
++// which stopped their timers: spareFresh) are closed first, so they do not pass for a full reserve.
++func (p *preconnectPool) Prefill() {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.closed {
++		return
++	}
++	now := time.Now()
++	p.ready = slices.DeleteFunc(p.ready, func(spare *preconnectSpare) bool {
++		if spareFresh(now, spare.expires) {
++			return false
++		}
++		spare.timer.Stop()
++		discardPreconnect(spare.conn)
++		return true
++	})
++	p.dialLocked(now, p.limit)
 +}
 +
 +// spareFresh tells a spare inside its lifetime by both of Go's clocks. The monotonic one, which timers and time
@@ -5185,11 +7107,23 @@
 +	defer p.wg.Done()
 +	ctx, cancel := context.WithTimeout(p.ctx, p.dialTimeout)
 +	preconnectDials.Add(1)
++	began := time.Now()
 +	conn, err := p.dial(ctx)
 +	cancel()
 +	p.mu.Lock()
 +	defer p.mu.Unlock()
-+	p.inFlight--
++	if err == nil && p.path == path {
++		p.tookLocked(time.Since(began))
++	}
++	p.landed(conn, err, life, path, false)
++}
++
++// landed takes the end of a dial that counts as in flight: the connection goes to the request that has waited
++// longest for its own dial (Dial), else into the reserve, late (tooLate) only if a place is free. mu is held.
++func (p *preconnectPool) landed(conn stat.Connection, err error, life time.Duration, path uint64, late bool) {
++	if p.path == path {
++		p.inFlight-- // a drop forgot the old path's
++	}
 +	if err != nil || p.closed || p.path != path {
 +		if conn != nil {
 +			discardPreconnect(conn)
@@ -5198,15 +7132,262 @@
 +			if p.failures < 5 {
 +				p.failures++
 +			}
-+			p.nextTry = time.Now().Add(preconnectBackoff * time.Duration(1<<(p.failures-1)))
++			backoff := preconnectBackoff * time.Duration(1<<(p.failures-1))
++			p.nextTry = time.Now().Add(backoff)
++			p.rescueLocked(backoff)
 +		}
++		p.releaseLocked()
 +		return
 +	}
 +	p.failures = 0
 +	p.nextTry = time.Time{}
++	p.rescueGap = 0
++	if len(p.waiting) > 0 {
++		w := p.waiting[0]
++		p.waiting = p.waiting[1:]
++		if w.holds { // for this one: it has no dial of its own
++			w.holds, w.gone = false, true
++			w.cancel()
++			w.spare <- conn
++			return
++		}
++		if w.path != p.path {
++			// Its own dial went through a network that may be gone: not wanted any more, nor may it be a spare. If that
++			// network still works it finishes its handshake like any spare that is not used, instead of breaking off.
++			w.gone = true
++			w.limit = time.AfterFunc(p.dialTimeout, w.cancel)
++			w.spare <- conn
++			p.dialLocked(time.Now(), min(p.strandedLocked(), p.limit)) // for the others on the old path
++			return
++		}
++		// The request's own dial takes this one's place in the reserve, for as long as any spare's may take (tooLate).
++		w.served, w.life = true, life
++		w.extra = late && len(p.ready)+p.inFlight >= p.limit
++		p.inFlight++
++		w.limit = time.AfterFunc(p.dialTimeout, func() { p.tooLate(w) })
++		w.close = context.AfterFunc(p.ctx, w.cancel)
++		p.wg.Add(1)
++		w.spare <- conn
++		return
++	}
++	if late && len(p.ready)+p.inFlight >= p.limit { // it comes on top of the places
++		discardPreconnect(conn)
++		return
++	}
 +	spare := &preconnectSpare{conn: conn, expires: time.Now().Add(life)}
 +	p.ready = append(p.ready, spare)
 +	spare.timer = time.AfterFunc(life, func() { p.expire(spare) })
++}
++
++// tooLate takes the place in the reserve from a request's own dial that needs longer than a spare's may, as if it had
++// failed: the next request starts another. The dial itself goes on up to preconnectOwnLimit (finished).
++func (p *preconnectPool) tooLate(w *preconnectWaiter) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if w.over {
++		return
++	}
++	w.late = true
++	w.limit = time.AfterFunc(time.Until(w.began.Add(preconnectOwnLimit)), w.cancel)
++	p.landed(nil, context.DeadlineExceeded, w.life, w.path, false)
++}
++
++// finished takes the end of a request's own dial that was left to the reserve. A connection that came too late serves
++// the request that waits longest, or takes a place in the reserve if one is free, and is closed unused otherwise.
++// mu is held.
++func (p *preconnectPool) finished(w *preconnectWaiter, conn stat.Connection, err error) {
++	w.over = true
++	w.limit.Stop()
++	w.close()
++	if w.late {
++		if err != nil { // tooLate has counted the failure; the outbound's dialer gives an empty connection with it
++			if conn != nil {
++				discardPreconnect(conn)
++			}
++			return
++		}
++		if p.path == w.path {
++			p.inFlight++ // tooLate had taken it off
++		}
++	}
++	p.landed(conn, err, w.life, w.path, w.late || w.extra)
++}
++
++// preconnectWaiter is a request whose own dial is under way. All but the channels is guarded by the pool's mu.
++type preconnectWaiter struct {
++	spare  chan stat.Connection // room for one
++	cancel context.CancelFunc   // ends the own dial
++	path   uint64               // the pool's path when the own dial began
++	began  time.Time            // when that was
++	served bool                 // it was given a spare: its own dial is the reserve's now
++	late   bool                 // served: the own dial has lost its place in the reserve (tooLate)
++	extra  bool                 // served by such a late one while the reserve was full: the own dial is one too many
++	over   bool                 // served: the own dial has ended
++	gone   bool                 // nobody wants the own dial's connection any more
++	life   time.Duration        // served: the spare's lifetime, for the connection that replaces it
++	limit  *time.Timer          // served, or replaced after a network change: ends an own dial that takes too long
++	close  func() bool          // served: undoes the own dial's end with the pool
++	holds  bool                 // it has not dialed yet: a dial of the reserve was started for it (Expect)
++	start  chan struct{}        // holds: closed when it is to dial after all (releaseLocked)
++}
++
++// raceOff: a request waits for its own dial only (SetPreconnectRace).
++var raceOff atomic.Bool
++
++// SetPreconnectRace turns preconnectPool.Dial off and on (on unless told), for the requests that dial from now on, and
++// with it announced requests (Expect): off,
++// a request without a spare waits for its own dial and nothing else, as before 2026-12-22. The embedder's way back without a new build (the Rantau engine's RACE=off).
++func SetPreconnectRace(on bool) { raceOff.Store(!on) }
++
++var errPreconnectClosed = errors.New("the outbound is closed")
++
++// Dial makes a connection for a request that found no spare: its own dial, or a connection of the reserve that is
++// ready first. The refill the request started, and the dials of the requests beside it, run at the same time, and on
++// a lossy line one of them is often stuck for a second or more (a lost SYN) or a few round trips (a lost piece of the
++// handshake); the request then no longer waits for exactly that one. The dial it did not need becomes the spare that
++// it took, so the connections opened are the same ones as without this: the same number, at the same moments.
++//
++// A request whose own dial began before a network change (DropPreconnects) goes on waiting for it, but if it still does
++// preconnectSettle later the reserve dials through the new network for it, instead of leaving it to sit out a dial on a
++// path that is gone (up to 16 s).
++//
++// A spare that is ready by now (it landed just after Take, or while Process waited between two tries) serves the
++// request at once, and the refill it causes takes the place of the request's own dial.
++//
++// A request that was announced (Expect) holds on for the dial that was started then, as long as such a dial takes on this
++// network and a quarter more, and makes its own only after that, or as soon as that dial fails. Before the first dial
++// has landed on a network there is no such time, and the request dials at once.
++//
++// dial gets a context that ends when ctx does; once the dial is left to the reserve it ends with preconnectOwnLimit and
++// with the outbound instead. A request still waiting when the outbound closes keeps its own dial, as without this:
++// Close ends the spares' dials and no other, and nothing is dialed after it.
++func (p *preconnectPool) Dial(ctx context.Context, dial func(context.Context) (stat.Connection, error)) (stat.Connection, error) {
++	type result struct {
++		conn stat.Connection
++		err  error
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err // an ended request dials nothing, not even for a moment
++	}
++	own := make(chan result, 1)
++	p.mu.Lock()
++	for {
++		if p.closed {
++			p.mu.Unlock()
++			return nil, errPreconnectClosed
++		}
++		spare := p.freshLocked(time.Now())
++		if spare == nil {
++			break
++		}
++		p.mu.Unlock()
++		if p.usable(spare) {
++			p.mu.Lock()
++			if now := time.Now(); !p.closed {
++				p.arrivedLocked(now)
++				p.refillLocked(now)
++			}
++			p.mu.Unlock()
++			preconnectRaced.Add(1)
++			return spare.conn, nil
++		}
++		p.mu.Lock()
++	}
++	dialCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
++	now := time.Now()
++	w := &preconnectWaiter{spare: make(chan stat.Connection, 1), cancel: cancel, path: p.path, began: now}
++	var hold time.Duration
++	if since := p.arrivedLocked(now); !since.IsZero() && p.spareLocked() > 0 {
++		if hold = since.Add(p.dialTime + p.dialTime/4).Sub(now); hold > 0 {
++			w.holds, w.start = true, make(chan struct{})
++		}
++	}
++	p.waiting = append(p.waiting, w)
++	if w.holds {
++		p.refillLocked(now) // the reserve has one less
++	}
++	p.mu.Unlock()
++	go func() {
++		var conn stat.Connection
++		err := errPreconnectClosed
++		if w.start != nil {
++			p.hold(w, dialCtx, hold)
++		}
++		if w.start == nil || p.wanted(w) {
++			conn, err = dial(dialCtx)
++		}
++		cancel()
++		p.mu.Lock()
++		defer p.mu.Unlock()
++		if err == nil && p.path == w.path {
++			p.tookLocked(time.Since(w.began))
++		}
++		switch {
++		case w.served:
++			p.finished(w, conn, err)
++			p.wg.Done()
++		case w.gone:
++			if w.limit != nil {
++				w.limit.Stop()
++			}
++			if conn != nil {
++				discardPreconnect(conn)
++			}
++		default:
++			p.leave(w)
++			own <- result{conn, err}
++		}
++	}()
++	select {
++	case conn := <-w.spare:
++		preconnectRaced.Add(1)
++		return conn, nil
++	case r := <-own:
++		return r.conn, r.err
++	case <-ctx.Done():
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	select { // what came at the same moment belongs to nobody
++	case conn := <-w.spare:
++		discardPreconnect(conn)
++	case r := <-own:
++		if r.conn != nil {
++			discardPreconnect(r.conn)
++		}
++	default:
++		w.gone = true
++		p.leave(w)
++		cancel()
++	}
++	return nil, ctx.Err()
++}
++
++// hold keeps w's own dial back while a dial of the reserve is under way for it, for limit at most.
++func (p *preconnectPool) hold(w *preconnectWaiter, ctx context.Context, limit time.Duration) {
++	timer := time.NewTimer(limit)
++	defer timer.Stop()
++	select {
++	case <-timer.C:
++	case <-w.start:
++	case <-ctx.Done():
++	}
++}
++
++// wanted ends w's holding on, and tells whether it is to dial now: not when it has its connection or its request ended,
++// nor when the outbound has closed, after which nothing is dialed.
++func (p *preconnectPool) wanted(w *preconnectWaiter) bool {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	w.holds, w.began = false, time.Now()
++	return !w.gone && !p.closed
++}
++
++// leave takes w off the waiting requests. mu is held.
++func (p *preconnectPool) leave(w *preconnectWaiter) {
++	if i := slices.Index(p.waiting, w); i >= 0 {
++		p.waiting = slices.Delete(p.waiting, i, i+1)
++	}
 +}
 +
 +// expire drops an unused spare at the end of its lifetime. It is replaced only
@@ -5248,6 +7429,9 @@
 +	p.mu.Lock()
 +	p.closed = true
 +	p.cancel()
++	if p.rescue != nil {
++		p.rescue.Stop()
++	}
 +	for _, spare := range p.ready {
 +		spare.timer.Stop()
 +		discardPreconnect(spare.conn)
@@ -5265,9 +7449,68 @@
 +	if session.IsPreconnectDisabled(ctx) {
 +		return nil
 +	}
++	if pool := h.reserve(ctx, dialer); pool != nil {
++		return pool.Take()
++	}
++	return nil
++}
++
++// dialRequest makes the connection of a request that takePreconnect had no spare for (preconnectPool.Dial).
++// A closed handler dials nothing: a request that waited through the engine's Stop, or whose dial failed after it, must
++// not open connections to a server the device has just left (errPreconnectClosed, which ends Process's retries).
++func (h *Handler) dialRequest(ctx context.Context, dialer internet.Dialer) (stat.Connection, error) {
 +	h.preMu.Lock()
++	closed := h.preClosed
++	h.preMu.Unlock()
++	if closed {
++		return nil, errPreconnectClosed
++	}
++	if h.testpre == 0 || h.reverse != nil || raceOff.Load() || session.IsPreconnectDisabled(ctx) {
++		return h.dialServer(ctx, dialer)
++	}
++	pool := h.reserve(ctx, dialer)
++	if pool == nil {
++		return nil, errPreconnectClosed
++	}
++	// The dial may outlive the request, whose Outbound changes while it runs: it gets a copy.
++	outbounds := slices.Clone(session.OutboundsFromContext(ctx))
++	if last := len(outbounds) - 1; last >= 0 {
++		ob := *outbounds[last]
++		outbounds[last] = &ob
++	}
++	return pool.Dial(ctx, func(dialCtx context.Context) (stat.Connection, error) {
++		return h.dialServer(session.ContextWithOutbounds(dialCtx, outbounds), dialer)
++	})
++}
++
++// PrefillPreconnects fills the reserve without a request, for an embedder that knows one is about to come (the
++// Rantau engine, only when asked to: docs/PRECONNECT.md). It returns at once; dialer is the outbound's own handler.
++func (h *Handler) PrefillPreconnects(dialer internet.Dialer) {
++	if h.testpre == 0 || h.reverse != nil {
++		return
++	}
++	if pool := h.reserve(context.Background(), dialer); pool != nil {
++		pool.Prefill()
++	}
++}
++
++// ExpectRequest announces a request to the server that comes about a round trip from now (preconnectPool.Expect), for an
++// embedder that sees the lookup before it. It returns at once; dialer is the outbound's own handler. Nothing happens
++// while the race is off (SetPreconnectRace), whose waiting the announced request needs.
++func (h *Handler) ExpectRequest(dialer internet.Dialer) {
++	if h.testpre == 0 || h.reverse != nil || raceOff.Load() {
++		return
++	}
++	if pool := h.reserve(context.Background(), dialer); pool != nil {
++		pool.Expect()
++	}
++}
++
++// reserve is the handler's pool, made on first use; nil once the handler is closed.
++func (h *Handler) reserve(ctx context.Context, dialer internet.Dialer) *preconnectPool {
++	h.preMu.Lock()
++	defer h.preMu.Unlock()
 +	if h.preClosed {
-+		h.preMu.Unlock()
 +		return nil
 +	}
 +	if h.prePool == nil {
@@ -5296,13 +7539,11 @@
 +			return h.dialServer(ctx, dialer)
 +		})
 +	}
-+	pool := h.prePool
-+	h.preMu.Unlock()
-+	return pool.Take()
++	return h.prePool
 +}
 --- /dev/null
 +++ b/proxy/vless/outbound/preconnect_drop_test.go
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,227 @@
 +package outbound
 +
 +import (
@@ -5425,6 +7666,611 @@
 +		t.Fatal("the stale spare was not closed")
 +	}
 +}
++
++// Prefill starts what a request would and no more; a full, failing or closed reserve dials nothing.
++func TestPreconnectPrefillDialsUpToTheLimitWithoutDemand(t *testing.T) {
++	var calls atomic.Int32
++	var fail atomic.Bool
++	p := newPreconnectPool(2, func(context.Context) (stat.Connection, error) {
++		calls.Add(1)
++		if fail.Load() {
++			return nil, errors.New("offline")
++		}
++		return &trackedConn{}, nil
++	})
++	p.Prefill()
++	eventually(t, func() bool { return readyCount(p) == 2 })
++	p.Prefill()
++	if calls.Load() != 2 || !p.lastDemand.IsZero() {
++		t.Fatalf("%d dials, demand at %v", calls.Load(), p.lastDemand)
++	}
++	fail.Store(true)
++	DropPreconnects()
++	p.Prefill()
++	eventually(t, func() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.failures == 2 && p.inFlight == 0 })
++	p.Prefill() // inside the cooldown
++	p.Close()
++	p.Prefill()
++	if calls.Load() != 4 {
++		t.Fatalf("%d dials", calls.Load())
++	}
++}
++
++// Dials still waiting on the old path end with it and do not hold back the new path's.
++func TestPreconnectDropFreesTheOldPathsDials(t *testing.T) {
++	var stuck atomic.Bool
++	stuck.Store(true)
++	var ended atomic.Int32
++	limit := make(chan struct{})
++	p := newPreconnectPool(2, func(ctx context.Context) (stat.Connection, error) {
++		if stuck.Load() {
++			select {
++			case <-ctx.Done():
++				t.Error("the drop broke off a dial")
++			case <-limit:
++			}
++			ended.Add(1)
++			return nil, context.DeadlineExceeded
++		}
++		return &trackedConn{}, nil
++	})
++	defer p.Close()
++	p.Take()
++	p.Take()
++	p.mu.Lock()
++	waiting := p.inFlight
++	p.mu.Unlock()
++	if waiting != 2 {
++		t.Fatalf("%d dials under way", waiting)
++	}
++	time.Sleep(20 * time.Millisecond) // both inside the old path's dial
++	stuck.Store(false)
++	DropPreconnects()
++	p.Take()
++	eventually(t, func() bool { return readyCount(p) == 2 })
++	if ended.Load() != 0 {
++		t.Fatal("the reserve waited for the old path's dials")
++	}
++	close(limit)
++	eventually(t, func() bool { return ended.Load() == 2 })
++	time.Sleep(20 * time.Millisecond)
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.inFlight != 0 || p.failures != 0 {
++		t.Fatalf("in flight %d, failures %d", p.inFlight, p.failures)
++	}
++}
++
++// An unlock after the device slept: the reserve may still hold spares from before the sleep, whose timers stopped with
++// the clock. Prefill closes them and dials new ones.
++func TestPrefillReplacesSparesFromBeforeASleep(t *testing.T) {
++	d := make(raceDials, 16)
++	p := newPreconnectPool(2, d.dial(false))
++	defer p.Close()
++	p.Prefill()
++	old := []*raceDial{d.next(t, false), d.next(t, false)}
++	for _, r := range old {
++		r.done <- nil
++	}
++	wantCounts(t, p, 2, 0, 0)
++	p.Prefill()
++	wantCounts(t, p, 2, 0, 0) // a full reserve is left alone
++	p.mu.Lock()
++	for _, spare := range p.ready {
++		spare.expires = time.Now().Add(-time.Second).Round(0) // its wall time has passed
++	}
++	p.mu.Unlock()
++	p.Prefill()
++	wantCounts(t, p, 0, 2, 0)
++	for _, r := range old {
++		if r.conn.closed.Load() != 1 {
++			t.Fatal("an old spare is still open")
++		}
++	}
++	d.next(t, false).done <- nil
++	d.next(t, false).done <- nil
++	wantCounts(t, p, 2, 0, 0)
++}
+--- /dev/null
++++ b/proxy/vless/outbound/preconnect_expect_test.go
+@@ -0,0 +1,497 @@
++package outbound
++
++import (
++	"context"
++	"errors"
++	"math/rand/v2"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++const (
++	testRTT  = 100 * time.Millisecond
++	testDial = 2 * testRTT // TCP, then REALITY
++)
++
++// expectPool is a pool whose dials take testDial, unless the test decides otherwise for one of them (by its number,
++// from 0), after a first dial has landed, been used and the reserve closed: the state on a page's first lookup.
++type expectPool struct {
++	*preconnectPool
++	mu     sync.Mutex
++	dials  int
++	conns  []*trackedConn
++	decide map[int]func(context.Context) error
++}
++
++func newExpectPool(t *testing.T) *expectPool {
++	p := &expectPool{decide: map[int]func(context.Context) error{}}
++	p.preconnectPool = newPreconnectPool(2, p.connect)
++	t.Cleanup(p.Close)
++	return p
++}
++
++func (p *expectPool) connect(ctx context.Context) (stat.Connection, error) {
++	p.mu.Lock()
++	n, conn := p.dials, &trackedConn{}
++	p.dials++
++	p.mu.Unlock()
++	if f := p.decide[n]; f != nil {
++		if err := f(ctx); err != nil {
++			return nil, err
++		}
++	} else {
++		select {
++		case <-time.After(testDial):
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++	p.mu.Lock()
++	p.conns = append(p.conns, conn)
++	p.mu.Unlock()
++	return conn, nil
++}
++
++func (p *expectPool) dialed() int { p.mu.Lock(); defer p.mu.Unlock(); return p.dials }
++
++// request does what Process does; it returns how long the connection took.
++func (p *expectPool) request(ctx context.Context) (time.Duration, error) {
++	began := time.Now()
++	if conn := p.Take(); conn != nil {
++		return time.Since(began), nil
++	}
++	_, err := p.Dial(ctx, p.connect)
++	return time.Since(began), err
++}
++
++// learn lets one request through and the spares it caused expire.
++func (p *expectPool) learn(t *testing.T) {
++	t.Helper()
++	if took, err := p.request(context.Background()); err != nil || took != testDial {
++		t.Fatal("the first request", took, err)
++	}
++	time.Sleep(time.Minute)
++	synctest.Wait()
++	if r, f, w := p.counts(); r+f+w != 0 {
++		t.Fatal("not at rest", r, f, w)
++	}
++	p.mu.Lock()
++	p.dials, p.conns = 0, nil
++	p.mu.Unlock()
++}
++
++// page asks for n names at once and makes each request when its answer is there; it returns the longest wait for a
++// connection.
++func (p *expectPool) page(t *testing.T, n int, announced bool) (longest time.Duration) {
++	t.Helper()
++	if announced {
++		for range n {
++			p.Expect()
++		}
++	}
++	time.Sleep(testRTT)
++	var wg sync.WaitGroup
++	var most atomic.Int64
++	for range n {
++		wg.Go(func() {
++			took, err := p.request(context.Background())
++			if err != nil {
++				t.Error(err)
++			}
++			for old := most.Load(); int64(took) > old && !most.CompareAndSwap(old, int64(took)); old = most.Load() {
++			}
++		})
++	}
++	wg.Wait()
++	return time.Duration(most.Load())
++}
++
++// The point of it: a new name's connection is a round trip further when its request comes, and no more are opened.
++func TestPreconnectExpectedRequestsWaitARoundTripLess(t *testing.T) {
++	for _, n := range []int{1, 2, 3, 8} {
++		synctest.Test(t, func(t *testing.T) {
++			dials, waits := map[bool]int{}, map[bool]time.Duration{}
++			for _, announced := range []bool{false, true} {
++				p := newExpectPool(t)
++				p.learn(t)
++				waits[announced] = p.page(t, n, announced)
++				time.Sleep(time.Second)
++				synctest.Wait()
++				if r, f, w := p.counts(); r != 2 || f != 0 || w != 0 || len(p.expected) != 0 {
++					t.Errorf("%d names, announced %v: %d ready, %d in flight, %d waiting, %d expected", n, announced, r, f, w, len(p.expected))
++				}
++				dials[announced] = p.dialed()
++				p.Close()
++			}
++			t.Logf("%d names at once: %v -> %v, dials %d -> %d", n, waits[false], waits[true], dials[false], dials[true])
++			if waits[false] != testDial || waits[true] != testDial-testRTT {
++				t.Errorf("%d names: waited %v without, %v with the announcement", n, waits[false], waits[true])
++			}
++			if dials[true] > dials[false] {
++				t.Errorf("%d names: %d dials, %d without the announcement", n, dials[true], dials[false])
++			}
++		})
++	}
++}
++
++// Spares that are there serve the announced requests first; only the others are dialed for.
++func TestPreconnectExpectCountsTheReserve(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p := newExpectPool(t)
++		p.learn(t)
++		p.request(context.Background()) // leaves two spares
++		time.Sleep(time.Second)
++		before := p.dialed()
++		p.Expect()
++		p.Expect()
++		synctest.Wait()
++		if n := p.dialed() - before; n != 0 {
++			t.Fatalf("%d dials for two requests that have a spare each", n)
++		}
++		p.Expect()
++		synctest.Wait()
++		if n := p.dialed() - before; n != 1 {
++			t.Fatalf("%d dials for a third", n)
++		}
++	})
++}
++
++// At most preconnectBurstMax are dialed for; a lookup that leads to nothing leaves a spare with a spare's lifetime,
++// which nothing replaces.
++func TestPreconnectExpectedRequestThatNeverComes(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p := newExpectPool(t)
++		p.learn(t)
++		for range 50 {
++			p.Expect()
++		}
++		synctest.Wait()
++		if n := p.dialed(); n != preconnectBurstMax {
++			t.Fatalf("%d dials", n)
++		}
++		time.Sleep(preconnectExpectFor + time.Millisecond)
++		if _, err := p.request(context.Background()); err != nil {
++			t.Fatal(err)
++		}
++		if len(p.expected) != 0 {
++			t.Fatal("still expected", len(p.expected))
++		}
++		time.Sleep(time.Minute)
++		synctest.Wait()
++		if r, f, w := p.counts(); r+f+w != 0 || p.dialed() != preconnectBurstMax {
++			t.Fatalf("%d ready, %d in flight, %d waiting, %d dials", r, f, w, p.dialed())
++		}
++	})
++}
++
++// The dial that was started for a request is stuck (its SYN was lost): the request makes its own once it is late.
++func TestPreconnectExpectedDialStuck(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p := newExpectPool(t)
++		p.learn(t)
++		stuck := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
++		p.decide[0], p.decide[1], p.decide[2] = stuck, stuck, stuck // the reserve's own two as well
++		p.Expect()
++		time.Sleep(testRTT)
++		took, err := p.request(context.Background())
++		if want := testDial/4 + testDial + testRTT; err != nil || took != want {
++			t.Fatalf("%v, %v; want %v", took, err, want)
++		}
++		if p.dialTime != testDial { // the time it held on is no part of its dial
++			t.Fatal("a dial is taken to need", p.dialTime)
++		}
++	})
++}
++
++// The dial that was started for a request fails, and so do the reserve's two that could have stood in for it: the
++// request makes its own at that moment, not when the dial would have been late.
++func TestPreconnectExpectedDialFails(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p := newExpectPool(t)
++		p.learn(t)
++		fails := func(context.Context) error { time.Sleep(testDial * 6 / 10); return errors.New("reset") }
++		p.decide[0], p.decide[1], p.decide[2] = fails, fails, fails
++		p.Expect()
++		time.Sleep(testRTT)
++		took, err := p.request(context.Background())
++		if want := testDial*6/10 + testDial; err != nil || took != want {
++			t.Fatalf("%v, %v; want %v", took, err, want)
++		}
++	})
++}
++
++// Before a dial has landed on this network, and after a change of it, there is no telling when one is late: the request
++// dials at once.
++func TestPreconnectExpectedOnAnUnknownNetwork(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p := newExpectPool(t)
++		stuck := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
++		p.decide[0], p.decide[1] = stuck, stuck
++		p.Expect()
++		time.Sleep(testRTT)
++		if took, err := p.request(context.Background()); err != nil || took != testDial {
++			t.Fatal(took, err)
++		}
++	})
++	synctest.Test(t, func(t *testing.T) {
++		p := newExpectPool(t)
++		p.learn(t)
++		p.decide[0] = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
++		p.Expect()
++		time.Sleep(testRTT)
++		done := make(chan time.Duration)
++		go func() { took, _ := p.request(context.Background()); done <- took }()
++		time.Sleep(10 * time.Millisecond)
++		p.drop() // it holds on for a dial through the old network
++		if took := <-done; took != 10*time.Millisecond+testDial {
++			t.Fatal(took)
++		}
++		if len(p.expected) != 0 {
++			t.Fatal("the old network's requests are still expected")
++		}
++		time.Sleep(time.Minute)
++	})
++	synctest.Test(t, func(t *testing.T) { // what a dial took on the old network says nothing about the new one
++		p := newExpectPool(t)
++		p.learn(t)
++		p.drop()
++		for i := range 3 { // more than the reserve refills beside the request
++			p.decide[i] = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
++		}
++		for range 3 {
++			p.Expect()
++		}
++		time.Sleep(testRTT)
++		if took, err := p.request(context.Background()); err != nil || took != testDial {
++			t.Fatal(took, err)
++		}
++	})
++}
++
++// Nothing is dialed for lookups while dials fail (the back-off) or after the outbound closed, and a request that holds
++// on when it closes ends then, without a dial.
++func TestPreconnectExpectKeepsTheReservesLimits(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p := newExpectPool(t)
++		p.learn(t)
++		p.decide[0] = func(context.Context) error { return errors.New("offline") }
++		p.Expect()
++		synctest.Wait()
++		p.Expect()
++		synctest.Wait()
++		if n := p.dialed(); n != 1 {
++			t.Fatalf("%d dials during the back-off", n)
++		}
++		time.Sleep(5 * time.Second)
++		p.Expect()
++		time.Sleep(testRTT)
++		done := make(chan error)
++		go func() { _, err := p.request(context.Background()); done <- err }()
++		synctest.Wait()
++		before := p.dialed()
++		p.Close()
++		if err := <-done; !errors.Is(err, errPreconnectClosed) {
++			t.Fatal(err)
++		}
++		p.Expect()
++		time.Sleep(time.Second)
++		synctest.Wait()
++		if n := p.dialed(); n != before {
++			t.Fatalf("%d dials after Close", n-before)
++		}
++	})
++}
++
++// A request that ends while it holds on takes nothing and dials nothing; its connection is the reserve's.
++func TestPreconnectExpectedRequestEnds(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p := newExpectPool(t)
++		p.learn(t)
++		p.Expect()
++		time.Sleep(testRTT)
++		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
++		defer cancel()
++		if _, err := p.request(ctx); !errors.Is(err, context.DeadlineExceeded) {
++			t.Fatal(err)
++		}
++		time.Sleep(time.Second)
++		synctest.Wait()
++		if r, f, w := p.counts(); r != 3 || f != 0 || w != 0 || p.dialed() != 3 {
++			t.Fatalf("%d ready, %d in flight, %d waiting, %d dials", r, f, w, p.dialed())
++		}
++	})
++}
++
++// Lookups, requests that come or do not, slow and failing dials, requests that end and network changes, all at once:
++// every request ends, and every connection is with a request or closed.
++func TestPreconnectExpectAccounts(t *testing.T) {
++	for seed := range uint64(40) {
++		synctest.Test(t, func(t *testing.T) {
++			r := rand.New(rand.NewPCG(seed, 7))
++			p := newExpectPool(t)
++			for i := range 2000 {
++				switch d := time.Duration(r.IntN(400)) * time.Millisecond; r.IntN(10) {
++				case 0:
++					p.decide[i] = func(context.Context) error { time.Sleep(d); return errors.New("reset") }
++				case 1:
++					p.decide[i] = func(ctx context.Context) error {
++						select {
++						case <-time.After(5 * d):
++							return nil
++						case <-ctx.Done():
++							return ctx.Err()
++						}
++					}
++				}
++			}
++			var mu sync.Mutex
++			taken := map[stat.Connection]int{}
++			var wg sync.WaitGroup
++			for range 150 {
++				if r.IntN(4) > 0 {
++					p.Expect()
++				}
++				if after, limit := time.Duration(r.IntN(300))*time.Millisecond, time.Duration(20+r.IntN(4000))*time.Millisecond; r.IntN(5) > 0 {
++					wg.Go(func() {
++						time.Sleep(after)
++						ctx, cancel := context.WithTimeout(context.Background(), limit)
++						defer cancel()
++						conn := p.Take()
++						if conn == nil {
++							var err error
++							if conn, err = p.Dial(ctx, p.connect); err != nil {
++								return
++							}
++						}
++						mu.Lock()
++						taken[conn]++
++						mu.Unlock()
++					})
++				}
++				if r.IntN(30) == 0 {
++					p.drop()
++				}
++				time.Sleep(time.Duration(r.IntN(60)) * time.Millisecond)
++			}
++			wg.Wait()
++			time.Sleep(time.Minute)
++			synctest.Wait()
++			if rd, f, w := p.counts(); rd+f+w != 0 {
++				t.Errorf("seed %d: %d ready, %d in flight, %d waiting a minute later", seed, rd, f, w)
++			}
++			p.mu.Lock()
++			defer p.mu.Unlock()
++			for _, conn := range p.conns {
++				if n, closed := taken[conn], conn.closed.Load(); n > 1 || n == 1 && closed != 0 || n == 0 && closed == 0 {
++					t.Errorf("seed %d: a connection taken %d times and closed %d times", seed, n, closed)
++				}
++			}
++			if t.Failed() {
++				return
++			}
++			if len(taken) < 60 {
++				t.Errorf("seed %d: only %d requests were served", seed, len(taken))
++			}
++		})
++	}
++}
++
++// Close at any moment of all that: it returns, every request ends, no connection is left open and none is made later.
++func TestPreconnectCloseAmongExpectedRequests(t *testing.T) {
++	for seed := range uint64(400) {
++		synctest.Test(t, func(t *testing.T) {
++			r := rand.New(rand.NewPCG(seed, 9))
++			p := newExpectPool(t)
++			p.learn(t)
++			for i := range 200 {
++				if r.IntN(3) == 0 {
++					d, fails := time.Duration(r.IntN(8))*testRTT/2, r.IntN(2) == 0
++					p.decide[i] = func(ctx context.Context) error {
++						select {
++						case <-time.After(d):
++						case <-ctx.Done():
++							return ctx.Err()
++						}
++						if fails {
++							return errors.New("reset")
++						}
++						return nil
++					}
++				}
++			}
++			var mu sync.Mutex
++			taken := map[stat.Connection]bool{}
++			var wg sync.WaitGroup
++			for range 12 {
++				p.Expect()
++				after := time.Duration(r.IntN(6)) * testRTT / 2
++				wg.Go(func() {
++					time.Sleep(after)
++					conn := p.Take()
++					if conn == nil {
++						conn, _ = p.Dial(context.Background(), p.connect)
++					}
++					if conn != nil {
++						mu.Lock()
++						taken[conn] = true
++						mu.Unlock()
++					}
++				})
++			}
++			time.Sleep(time.Duration(r.IntN(16)) * testRTT / 4)
++			p.Close()
++			synctest.Wait() // a request that had decided to dial at that very moment has begun
++			before := p.dialed()
++			wg.Wait()
++			time.Sleep(time.Minute)
++			synctest.Wait()
++			if n := p.dialed() - before; n != 0 {
++				t.Errorf("seed %d: %d dials after Close", seed, n)
++			}
++			for _, conn := range p.conns {
++				if !taken[conn] && conn.closed.Load() == 0 {
++					t.Errorf("seed %d: a connection was left open", seed)
++				}
++			}
++		})
++	}
++}
++
++// The narrowest case of it: the dial a request held on for fails, another one lands and serves it, and the outbound
++// closes, all before the request's goroutine has run again. Its place in the reserve must still be given back, or Close
++// waits for ever.
++func TestPreconnectCloseJustAfterAReleasedRequestWasServed(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p := newExpectPool(t)
++		p.learn(t)
++		p.Expect()
++		time.Sleep(testRTT)
++		done := make(chan stat.Connection, 1)
++		go func() { conn, _ := p.Dial(context.Background(), p.connect); done <- conn }()
++		synctest.Wait()
++		pool, landing := p.preconnectPool, &trackedConn{}
++		pool.mu.Lock()
++		if len(pool.waiting) != 1 || !pool.waiting[0].holds {
++			t.Fatal("the request does not hold on")
++		}
++		pool.waiting[0].holds = false
++		close(pool.waiting[0].start)
++		pool.landed(landing, nil, time.Minute, pool.path, false)
++		pool.closed = true
++		pool.cancel()
++		pool.mu.Unlock()
++		if conn := <-done; conn != stat.Connection(landing) {
++			t.Fatal("not served")
++		}
++		before := p.dialed()
++		p.Close() // synctest fails the test when this never returns
++		if n := p.dialed() - before; n != 0 {
++			t.Fatalf("%d dials after Close", n)
++		}
++	})
++}
 --- /dev/null
 +++ b/proxy/vless/outbound/preconnect_policy.go
 @@ -0,0 +1,22 @@
@@ -5451,8 +8297,756 @@
 +	warm:   0,
 +}
 --- /dev/null
++++ b/proxy/vless/outbound/preconnect_race_test.go
+@@ -0,0 +1,745 @@
++package outbound
++
++import (
++	"context"
++	"errors"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/proxy/vless"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// raceDials hands each dial of a pool or of a request to the test, which ends it.
++type raceDials chan *raceDial
++
++type raceDial struct {
++	own  bool
++	ctx  context.Context
++	done chan error
++	conn *trackedConn
++}
++
++func (d raceDials) dial(own bool) func(context.Context) (stat.Connection, error) {
++	return func(ctx context.Context) (stat.Connection, error) {
++		r := &raceDial{own: own, ctx: ctx, done: make(chan error, 1), conn: &trackedConn{}}
++		d <- r
++		var err error
++		select {
++		case err = <-r.done:
++		case <-ctx.Done():
++			err = ctx.Err()
++		}
++		if err != nil {
++			return &stat.CounterConnection{}, err // not nil, as Handler.Dial of app/proxyman/outbound gives it
++		}
++		return r.conn, nil
++	}
++}
++
++// next returns the dial that started next: the spares of a refill and a request's own start in no set order.
++func (d raceDials) next(t *testing.T, own bool) *raceDial {
++	t.Helper()
++	deadline := time.After(5 * time.Second)
++	for {
++		select {
++		case r := <-d:
++			if r.own == own {
++				return r
++			}
++			d <- r
++			time.Sleep(time.Millisecond)
++		case <-deadline:
++			t.Fatal("no such dial started")
++		}
++	}
++}
++
++type raceResult struct {
++	conn stat.Connection
++	err  error
++}
++
++// ask is a request: it takes a spare, or dials as Process does.
++func (d raceDials) ask(ctx context.Context, p *preconnectPool) chan raceResult {
++	out := make(chan raceResult, 1)
++	go func() {
++		if conn := p.Take(); conn != nil {
++			out <- raceResult{conn, nil}
++			return
++		}
++		conn, err := p.Dial(ctx, d.dial(true))
++		out <- raceResult{conn, err}
++	}()
++	return out
++}
++
++func (p *preconnectPool) counts() (ready, inFlight, waiting int) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	return len(p.ready), p.inFlight, len(p.waiting)
++}
++
++func wantCounts(t *testing.T, p *preconnectPool, ready, inFlight, waiting int) {
++	t.Helper()
++	eventually(t, func() bool { r, f, w := p.counts(); return r == ready && f == inFlight && w == waiting })
++}
++
++// A request whose own dial is stuck takes the first spare that is ready; its own dial becomes that spare.
++func TestPreconnectRequestTakesWhicheverConnectionIsReadyFirst(t *testing.T) {
++	d := make(raceDials, 16)
++	p := newPreconnectPool(2, d.dial(false))
++	defer p.Close()
++	got := d.ask(context.Background(), p)
++	own, a, b := d.next(t, true), d.next(t, false), d.next(t, false)
++	wantCounts(t, p, 0, 2, 1)
++	a.done <- nil
++	if r := <-got; r.err != nil || r.conn != stat.Connection(a.conn) {
++		t.Fatalf("got %v, %v", r.conn, r.err)
++	}
++	wantCounts(t, p, 0, 2, 0) // the other spare and the request's own dial: never more than two
++	b.done <- nil
++	own.done <- nil
++	wantCounts(t, p, 2, 0, 0)
++	if len(d) != 0 || own.conn.closed.Load() != 0 {
++		t.Fatal("a connection was opened or closed that the request did not need")
++	}
++	// Both are spares like any other.
++	if p.Take() == nil || p.Take() == nil {
++		t.Fatal("the request's own connection is not a spare")
++	}
++}
++
++// The usual case: the own dial ends first, and the reserve is untouched. Its failure is the request's as before.
++func TestPreconnectOwnDialFirst(t *testing.T) {
++	d := make(raceDials, 16)
++	p := newPreconnectPool(2, d.dial(false))
++	defer p.Close()
++	got := d.ask(context.Background(), p)
++	own := d.next(t, true)
++	own.done <- nil
++	if r := <-got; r.conn != stat.Connection(own.conn) {
++		t.Fatalf("got %v, %v", r.conn, r.err)
++	}
++	wantCounts(t, p, 0, 2, 0)
++	got = d.ask(context.Background(), p)
++	offline := errors.New("offline")
++	d.next(t, true).done <- offline
++	if r := <-got; r.err != offline {
++		t.Fatalf("got %v, %v", r.conn, r.err)
++	}
++	wantCounts(t, p, 0, 2, 0)
++}
++
++// Requests are served in the order they came, and a dial that one of them left behind serves the next.
++func TestPreconnectServesTheOldestRequestFirst(t *testing.T) {
++	d := make(raceDials, 16)
++	p := newPreconnectPool(1, d.dial(false))
++	defer p.Close()
++	first := d.ask(context.Background(), p)
++	firstOwn, spare := d.next(t, true), d.next(t, false)
++	wantCounts(t, p, 0, 1, 1)
++	second := d.ask(context.Background(), p)
++	secondOwn := d.next(t, true)
++	wantCounts(t, p, 0, 1, 2)
++	spare.done <- nil
++	if r := <-first; r.conn != stat.Connection(spare.conn) {
++		t.Fatal("not the oldest")
++	}
++	wantCounts(t, p, 0, 1, 1)
++	firstOwn.done <- nil
++	if r := <-second; r.conn != stat.Connection(firstOwn.conn) {
++		t.Fatal("the next request did not get the dial that was left behind")
++	}
++	wantCounts(t, p, 0, 1, 0)
++	secondOwn.done <- nil
++	wantCounts(t, p, 1, 0, 0)
++}
++
++// A request that ends while it waits ends its own dial and takes nothing.
++func TestPreconnectEndedRequestTakesNothing(t *testing.T) {
++	d := make(raceDials, 16)
++	p := newPreconnectPool(1, d.dial(false))
++	defer p.Close()
++	ctx, cancel := context.WithCancel(context.Background())
++	got := d.ask(ctx, p)
++	own, spare := d.next(t, true), d.next(t, false)
++	cancel()
++	if r := <-got; !errors.Is(r.err, context.Canceled) || r.conn != nil {
++		t.Fatalf("got %v, %v", r.conn, r.err)
++	}
++	<-own.ctx.Done()
++	spare.done <- nil
++	wantCounts(t, p, 1, 0, 0)
++}
++
++// left is a request that was served by a spare: its own dial, and the reserve's other dial if there is one.
++func (d raceDials) left(t *testing.T, p *preconnectPool) (own *raceDial, others []*raceDial) {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	got := d.ask(ctx, p)
++	own = d.next(t, true)
++	first := d.next(t, false)
++	for range p.limit - 1 {
++		others = append(others, d.next(t, false))
++	}
++	first.done <- nil
++	if r := <-got; r.conn != stat.Connection(first.conn) {
++		t.Fatalf("got %v, %v", r.conn, r.err)
++	}
++	cancel() // the request is over
++	return own, others
++}
++
++// An own dial left to the reserve has a place there for as long as a spare's dial may take. It goes on after that, so its
++// handshake does not break off in the middle, and is closed unused if the reserve is full when it ends.
++func TestPreconnectLeftDialFinishesItsHandshake(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		d := make(raceDials, 16)
++		p := newPreconnectPool(1, d.dial(false))
++		defer p.Close()
++		own, _ := d.left(t, p)
++		time.Sleep(preconnectDialTimeout - time.Millisecond)
++		wantCounts(t, p, 0, 1, 0)
++		time.Sleep(2 * time.Millisecond)
++		wantCounts(t, p, 0, 0, 0)
++		time.Sleep(preconnectBackoff)
++		p.Prefill()
++		d.next(t, false).done <- nil // the place is free for another
++		wantCounts(t, p, 1, 0, 0)
++		if own.ctx.Err() != nil {
++			t.Fatal("the dial was broken off")
++		}
++		own.done <- nil
++		eventually(t, func() bool { return own.conn.closed.Load() == 1 })
++		wantCounts(t, p, 1, 0, 0)
++	})
++}
++
++// One that comes too late is a spare like any other if the reserve has a place for it.
++func TestPreconnectLateDialFillsAFreePlace(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		d := make(raceDials, 16)
++		p := newPreconnectPool(1, d.dial(false))
++		defer p.Close()
++		own, _ := d.left(t, p)
++		time.Sleep(2 * preconnectDialTimeout)
++		own.done <- nil
++		wantCounts(t, p, 1, 0, 0)
++		time.Sleep(p.policy.ttlMax)
++		wantCounts(t, p, 0, 0, 0)
++		if own.conn.closed.Load() != 1 || len(d) != 0 {
++			t.Fatalf("closed %d times, %d more dials", own.conn.closed.Load(), len(d))
++		}
++	})
++}
++
++// It serves a request that waits, also when the reserve has no place, and the reserve still never holds more than its limit.
++func TestPreconnectLateDialServesAWaitingRequest(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		d := make(raceDials, 16)
++		p := newPreconnectPool(2, d.dial(false))
++		defer p.Close()
++		own, others := d.left(t, p)
++		others[0].done <- nil
++		wantCounts(t, p, 1, 1, 0)
++		time.Sleep(preconnectDialTimeout + preconnectBackoff + time.Millisecond)
++		if p.Take() == nil {
++			t.Fatal("no spare")
++		}
++		got := d.ask(context.Background(), p)
++		second, a, b := d.next(t, true), d.next(t, false), d.next(t, false)
++		wantCounts(t, p, 0, 2, 1)
++		own.done <- nil
++		if r := <-got; r.conn != stat.Connection(own.conn) {
++			t.Fatalf("got %v, %v", r.conn, r.err)
++		}
++		a.done <- nil
++		b.done <- nil
++		second.done <- nil
++		synctest.Wait()
++		wantCounts(t, p, 2, 0, 0)
++		if closed := a.conn.closed.Load() + b.conn.closed.Load() + second.conn.closed.Load(); closed != 1 || len(d) != 0 {
++			t.Fatalf("%d of three closed, %d more dials", closed, len(d))
++		}
++	})
++}
++
++// It ends before the connect timeout of Xray does, which would count as a server that does not answer.
++func TestPreconnectLeftDialEnds(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		d := make(raceDials, 16)
++		p := newPreconnectPool(1, d.dial(false))
++		defer p.Close()
++		started := time.Now()
++		got := d.ask(context.Background(), p)
++		own, spare := d.next(t, true), d.next(t, false)
++		time.Sleep(2 * time.Second)
++		spare.done <- nil
++		<-got
++		<-own.ctx.Done()
++		if took := time.Since(started); took != preconnectOwnLimit || !errors.Is(own.ctx.Err(), context.Canceled) {
++			t.Fatalf("ended after %v with %v", took, own.ctx.Err())
++		}
++		wantCounts(t, p, 0, 0, 0)
++	})
++}
++
++// Its end without a connection is no second failure: the reserve would pause again, long after the dial was given up.
++func TestPreconnectLateDialFailsOnce(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		d := make(raceDials, 16)
++		p := newPreconnectPool(1, d.dial(false))
++		defer p.Close()
++		d.left(t, p)
++		time.Sleep(preconnectOwnLimit + time.Millisecond)
++		p.Prefill()
++		synctest.Wait()
++		if len(d) != 1 {
++			t.Fatalf("%d dials for the free place: the reserve pauses after %d failures", len(d), p.failures)
++		}
++	})
++}
++
++// The limit may be over at the moment the dial ends: it has no place to give back then.
++func TestPreconnectLimitAfterTheEndTakesNothing(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		d := make(raceDials, 16)
++		p := newPreconnectPool(1, d.dial(false))
++		defer p.Close()
++		got := d.ask(context.Background(), p)
++		own, spare := d.next(t, true), d.next(t, false)
++		wantCounts(t, p, 0, 1, 1)
++		w := p.waiting[0]
++		spare.done <- nil
++		<-got
++		own.done <- nil
++		wantCounts(t, p, 1, 0, 0)
++		p.tooLate(w)
++		wantCounts(t, p, 1, 0, 0)
++	})
++}
++
++// One that goes on when the network changes is neither a spare of the new network nor given to a request there.
++func TestPreconnectLateDialOfTheOldPathIsClosed(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		d := make(raceDials, 16)
++		p := newPreconnectPool(1, d.dial(false))
++		defer p.Close()
++		own, _ := d.left(t, p)
++		p.drop()
++		time.Sleep(time.Second)
++		got := d.ask(context.Background(), p)
++		fresh, spare := d.next(t, true), d.next(t, false)
++		time.Sleep(preconnectDialTimeout - 500*time.Millisecond)
++		wantCounts(t, p, 0, 1, 1) // it has lost its place, which was not one of the new network's
++		if own.ctx.Err() != nil {
++			t.Fatal("the dial was broken off")
++		}
++		own.done <- nil
++		eventually(t, func() bool { return own.conn.closed.Load() == 1 })
++		wantCounts(t, p, 0, 1, 1)
++		fresh.done <- nil
++		if r := <-got; r.conn != stat.Connection(fresh.conn) {
++			t.Fatalf("got %v, %v", r.conn, r.err)
++		}
++		spare.done <- nil
++		wantCounts(t, p, 1, 0, 0)
++	})
++}
++
++// Close ends it, whether it still has its place or not.
++func TestPreconnectCloseEndsLateDials(t *testing.T) {
++	for _, after := range []time.Duration{time.Second, 5 * time.Second} {
++		synctest.Test(t, func(t *testing.T) {
++			d := make(raceDials, 16)
++			p := newPreconnectPool(1, d.dial(false))
++			own, _ := d.left(t, p)
++			time.Sleep(after)
++			started := time.Now()
++			p.Close()
++			if own.ctx.Err() == nil || time.Since(started) != 0 {
++				t.Fatalf("after %v: Close took %v, the dial ended with %v", after, time.Since(started), own.ctx.Err())
++			}
++			time.Sleep(time.Minute)
++			wantCounts(t, p, 0, 0, 0)
++		})
++	}
++}
++
++// After a network change a request does not sit out its dial through the old network.
++func TestPreconnectNetworkChangeServesRequestsStuckOnTheOldPath(t *testing.T) {
++	d := make(raceDials, 32)
++	p := newPreconnectPool(2, d.dial(false))
++	defer p.Close()
++	var got []chan raceResult
++	var stuck []*raceDial
++	for range 3 {
++		got = append(got, d.ask(context.Background(), p))
++		stuck = append(stuck, d.next(t, true))
++	}
++	d.next(t, false)
++	d.next(t, false)
++	wantCounts(t, p, 0, 2, 3)
++	DropPreconnects()
++	var served atomic.Int32
++	for range 3 {
++		fresh := d.next(t, false)
++		if fresh.ctx.Err() != nil {
++			t.Fatal("a dial of the old path")
++		}
++		fresh.done <- nil
++	}
++	for _, g := range got {
++		if r := <-g; r.err != nil {
++			t.Fatal(r.err)
++		}
++		served.Add(1)
++	}
++	for _, own := range stuck {
++		if own.ctx.Err() != nil {
++			t.Fatal("a dial that may still finish was broken off")
++		}
++	}
++	stuck[0].done <- nil // the old network still works: never a spare, though
++	eventually(t, func() bool { return stuck[0].conn.closed.Load() == 1 })
++	for _, own := range stuck {
++		<-own.ctx.Done() // at the spares' limit
++	}
++	r, f, w := p.counts()
++	if served.Load() != 3 || r+f > 2 || w != 0 {
++		t.Fatalf("served %d, ready %d, in flight %d, waiting %d", served.Load(), r, f, w)
++	}
++}
++
++// A network change reported several times opens the new network's connections once, after the last report, and no more
++// than the requests that still wait on the old one.
++func TestPreconnectNetworkChangeDialsOncePerChange(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		d := make(raceDials, 64)
++		p := newPreconnectPool(2, d.dial(false))
++		defer p.Close()
++		var got []chan raceResult
++		var own []*raceDial
++		for range 3 {
++			got = append(got, d.ask(context.Background(), p))
++			own = append(own, d.next(t, true))
++		}
++		d.next(t, false)
++		d.next(t, false)
++		for range 3 {
++			p.drop()
++			time.Sleep(30 * time.Millisecond)
++		}
++		own[1].done <- nil // the path was only reported, not lost, for two of them
++		own[2].done <- nil
++		time.Sleep(preconnectSettle - 31*time.Millisecond)
++		synctest.Wait()
++		if len(d) != 0 {
++			t.Fatalf("%d dials before the change settled", len(d))
++		}
++		time.Sleep(2 * time.Millisecond)
++		synctest.Wait()
++		if len(d) != 1 {
++			t.Fatalf("%d dials for one request left on the old path", len(d))
++		}
++		d.next(t, false).done <- nil
++		for _, g := range got {
++			if r := <-g; r.err != nil {
++				t.Fatal(r.err)
++			}
++		}
++		<-own[0].ctx.Done()
++		time.Sleep(time.Minute)
++		synctest.Wait()
++		if len(d) != 0 {
++			t.Fatalf("%d dials nobody waits for", len(d))
++		}
++	})
++}
++
++// A network that flaps, reported every 0.6 s for 24 s while nothing answers, costs a few dials more, not a round at each
++// report. The first connection that lands serves the others two at a time again.
++func TestPreconnectFlappingNetworkCostsFewRescueDials(t *testing.T) {
++	for _, requests := range []int{1, 6} {
++		synctest.Test(t, func(t *testing.T) {
++			d := make(raceDials, 256)
++			p := newPreconnectPool(2, d.dial(false))
++			defer p.Close()
++			var got []chan raceResult
++			for range requests {
++				got = append(got, d.ask(context.Background(), p))
++				d.next(t, true)
++			}
++			d.next(t, false)
++			d.next(t, false)
++			for range 40 {
++				p.drop()
++				time.Sleep(600 * time.Millisecond)
++			}
++			synctest.Wait()
++			t.Logf("%d requests: %d rescue dials for 40 reports", requests, len(d))
++			if len(d) == 0 || len(d) > 7 {
++				t.Errorf("%d requests: %d rescue dials", requests, len(d))
++			}
++			for len(d) > 0 {
++				<-d
++			}
++			// The network comes to stay: whoever still waits is served within the longest gap.
++			started := time.Now()
++			p.drop()
++			for range requests {
++				d.next(t, false).done <- nil
++			}
++			for _, g := range got {
++				if r := <-g; r.err != nil {
++					t.Fatal(r.err)
++				}
++			}
++			if took := time.Since(started); took > preconnectRescueRare+50*time.Millisecond {
++				t.Errorf("%d requests: served after %v", requests, took)
++			}
++			time.Sleep(time.Minute) // the replaced dials end
++		})
++	}
++}
++
++// What an earlier, fruitless change cost does not hold back the dials of one some time after it.
++func TestPreconnectRescueForgetsAnEarlierChange(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		d := make(raceDials, 64)
++		p := newPreconnectPool(2, d.dial(false))
++		defer p.Close()
++		ctx, cancel := context.WithCancel(context.Background())
++		first := d.ask(ctx, p)
++		for range 10 {
++			p.drop()
++			time.Sleep(600 * time.Millisecond)
++		}
++		cancel()
++		<-first
++		time.Sleep(preconnectRescueForget)
++		second := d.ask(context.Background(), p)
++		time.Sleep(10 * time.Millisecond)
++		for len(d) > 0 {
++			<-d
++		}
++		started := time.Now()
++		p.drop()
++		d.next(t, false).done <- nil
++		if r := <-second; r.err != nil {
++			t.Fatal(r.err)
++		}
++		if took := time.Since(started); took > preconnectSettle+50*time.Millisecond {
++			t.Errorf("served after %v", took)
++		}
++		time.Sleep(time.Minute) // the replaced dials end
++	})
++}
++
++// The new network is not ready when the first dials go out: they are repeated for the request on the old path, less and
++// less often, until one lands, and not after that.
++func TestPreconnectRescueIsRepeated(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		d := make(raceDials, 64)
++		p := newPreconnectPool(2, d.dial(false))
++		defer p.Close()
++		got := d.ask(context.Background(), p)
++		d.next(t, true)
++		d.next(t, false)
++		d.next(t, false)
++		started := time.Now()
++		p.drop()
++		for range 3 {
++			d.next(t, false).done <- errors.New("network is unreachable")
++		}
++		d.next(t, false).done <- nil
++		if r := <-got; r.err != nil {
++			t.Fatal(r.err)
++		}
++		// After 500 ms, then 500, 1000 and 2000 ms later.
++		if took := time.Since(started); took < 3900*time.Millisecond || took > 4100*time.Millisecond {
++			t.Fatal("served after", took)
++		}
++		time.Sleep(time.Minute)
++		synctest.Wait()
++		if len(d) != 0 {
++			t.Fatalf("%d dials nobody waits for", len(d))
++		}
++	})
++}
++
++// A request that comes to Dial while a spare is ready (it landed after Take, or between two of Process's tries) takes
++// it; the refill stands in for its own dial, so the number of connections is the same.
++func TestPreconnectDialTakesAReadySpare(t *testing.T) {
++	d := make(raceDials, 16)
++	p := newPreconnectPool(2, d.dial(false))
++	defer p.Close()
++	if p.Take() != nil {
++		t.Fatal("empty")
++	}
++	spare := d.next(t, false)
++	d.next(t, false)
++	spare.done <- nil
++	wantCounts(t, p, 1, 1, 0)
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	defer cancel()
++	raced := PreconnectRaced()
++	if conn, err := p.Dial(ctx, d.dial(true)); err != nil || conn != stat.Connection(spare.conn) {
++		t.Fatalf("got %v, %v", conn, err)
++	}
++	wantCounts(t, p, 0, 2, 0)
++	if d.next(t, false); len(d) != 0 || PreconnectRaced() != raced+1 {
++		t.Fatalf("%d more dials, raced %d", len(d), PreconnectRaced()-raced)
++	}
++}
++
++// Close ends the reserve's dials, one left behind by a request too, but not the dial a request still waits for (its
++// handshake would break off for nothing), and dials nothing new.
++func TestPreconnectCloseEndsOnlyTheReservesDials(t *testing.T) {
++	d := make(raceDials, 16)
++	p := newPreconnectPool(2, d.dial(false))
++	first := d.ask(context.Background(), p)
++	left, a, b := d.next(t, true), d.next(t, false), d.next(t, false)
++	a.done <- nil
++	<-first
++	second := d.ask(context.Background(), p)
++	own := d.next(t, true)
++	wantCounts(t, p, 0, 2, 1)
++	p.Close() // returns once the reserve's dials are over
++	if left.ctx.Err() == nil || b.ctx.Err() == nil {
++		t.Fatal("a dial of the reserve goes on after Close")
++	}
++	if own.ctx.Err() != nil {
++		t.Fatal("Close broke off the dial of a waiting request")
++	}
++	own.done <- nil
++	if r := <-second; r.err != nil || r.conn != stat.Connection(own.conn) {
++		t.Fatalf("got %v, %v", r.conn, r.err)
++	}
++	if _, err := p.Dial(context.Background(), d.dial(true)); err != errPreconnectClosed || len(d) != 0 {
++		t.Fatalf("a closed reserve dialed: %v", err)
++	}
++}
++
++// A request that has ended dials nothing, also when Process tries again.
++func TestPreconnectEndedRequestDialsNothing(t *testing.T) {
++	d := make(raceDials, 64)
++	p := newPreconnectPool(1, d.dial(false))
++	defer p.Close()
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	for range 20 {
++		if _, err := p.Dial(ctx, d.dial(true)); !errors.Is(err, context.Canceled) {
++			t.Fatal(err)
++		}
++	}
++	time.Sleep(20 * time.Millisecond)
++	if len(d) != 0 {
++		t.Fatalf("%d dials for a request that is over", len(d))
++	}
++}
++
++// With the race off a request takes nothing but its own dial, also when a spare lands first; that spare is the next
++// request's.
++func TestPreconnectRaceOff(t *testing.T) {
++	SetPreconnectRace(false)
++	defer SetPreconnectRace(true)
++	h := &Handler{testpre: 2, server: &protocol.ServerSpec{
++		Destination: xnet.TCPDestination(xnet.ParseAddress("198.51.100.1"), 2083),
++		User:        &protocol.MemoryUser{Account: &vless.MemoryAccount{Flow: vless.XRV}},
++	}}
++	defer h.Close()
++	own := make(chan struct{})
++	d := dialerFunc(func(ctx context.Context) (stat.Connection, error) {
++		if !session.IsPreconnect(ctx) {
++			<-own
++		}
++		return &trackedConn{}, nil
++	})
++	done := make(chan error, 1)
++	go func() {
++		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++			Target: xnet.TCPDestination(xnet.DomainAddress("www.example.com"), 443),
++		}})
++		done <- h.Process(ctx, &transport.Link{}, d)
++	}()
++	eventually(t, func() bool {
++		h.preMu.Lock()
++		defer h.preMu.Unlock()
++		return h.prePool != nil && readyCount(h.prePool) == 2
++	})
++	select {
++	case <-done:
++		t.Fatal("the request did not wait for its own dial")
++	case <-time.After(50 * time.Millisecond):
++	}
++	close(own)
++	<-done
++	if readyCount(h.prePool) != 2 {
++		t.Fatal("the reserve was touched")
++	}
++}
++
++type dialerFunc func(context.Context) (stat.Connection, error)
++
++func (f dialerFunc) Dial(ctx context.Context, _ xnet.Destination) (stat.Connection, error) {
++	return f(ctx)
++}
++func (dialerFunc) DestIpAddress() xnet.IP                                { return nil }
++func (dialerFunc) SetOutboundGateway(context.Context, *session.Outbound) {}
++
++// countingDialer counts the outbound's dials; each fails.
++type countingDialer struct{ dials atomic.Int32 }
++
++func (d *countingDialer) Dial(context.Context, xnet.Destination) (stat.Connection, error) {
++	d.dials.Add(1)
++	return nil, errors.New("reset")
++}
++func (*countingDialer) DestIpAddress() xnet.IP                                { return nil }
++func (*countingDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
++
++// After the outbound closed (the engine's Stop), a request that was waiting does not try the server again, and a
++// late one does not start: with a reserve, without one, and for a health probe.
++func TestClosedOutboundDialsNothing(t *testing.T) {
++	for _, c := range []struct {
++		name    string
++		testpre uint32
++		health  bool
++	}{{"reserve", 2, false}, {"no reserve", 0, false}, {"health probe", 2, true}} {
++		h := &Handler{testpre: c.testpre, server: &protocol.ServerSpec{
++			Destination: xnet.TCPDestination(xnet.ParseAddress("198.51.100.1"), 2083),
++			User:        &protocol.MemoryUser{Account: &vless.MemoryAccount{Flow: vless.XRV}},
++		}}
++		d := &countingDialer{}
++		process := func() error {
++			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++				Target: xnet.TCPDestination(xnet.DomainAddress("www.example.com"), 443),
++			}})
++			if c.health {
++				ctx = session.ContextWithPreconnectDisabled(ctx)
++			}
++			return h.Process(ctx, &transport.Link{}, d)
++		}
++		done := make(chan error, 1)
++		go func() { done <- process() }()
++		eventually(t, func() bool { return d.dials.Load() > 0 })
++		h.Close() // between two of the request's tries
++		before := d.dials.Load()
++		if err := <-done; err == nil {
++			t.Fatal("no error")
++		}
++		if err := process(); err != errPreconnectClosed {
++			t.Errorf("%s: a request after Close: %v", c.name, err)
++		}
++		if after := d.dials.Load() - before; after > 1 { // one may have been about to begin
++			t.Errorf("%s: %d dials after Close", c.name, after)
++		}
++	}
++}
+--- /dev/null
 +++ b/proxy/vless/outbound/preconnect_test.go
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,445 @@
 +package outbound
 +
 +import (
@@ -5696,8 +9290,10 @@
 +		t.Fatal("app demand did not initialize its reserve")
 +	}
 +	eventually(t, func() bool { return readyCount(p) == 2 })
-+	if d.fresh.Load() != 2 || d.reserve.Load() != 2 {
-+		t.Fatalf("unexpected app demand dials: fresh=%d reserve=%d", d.fresh.Load(), d.reserve.Load())
++	// Three more: its own and two spares, or three spares when one was ready before its own dial began.
++	fresh, reserve := d.fresh.Load(), d.reserve.Load()
++	if fresh+reserve != 4 || reserve != 2 && reserve != 3 {
++		t.Fatalf("unexpected app demand dials: fresh=%d reserve=%d", fresh, reserve)
 +	}
 +	p.mu.Lock()
 +	first, second := p.ready[0], p.ready[1]
@@ -5708,14 +9304,14 @@
 +	p.mu.Lock()
 +	untouched := len(p.ready) == 2 && p.ready[0] == first && p.ready[1] == second && p.inFlight == 0
 +	p.mu.Unlock()
-+	if !untouched || d.fresh.Load() != 3 || d.health.Load() != 2 || d.reserve.Load() != 2 || PreconnectHits() != hits || PreconnectMisses() != misses {
++	if !untouched || d.fresh.Load() != fresh+1 || d.health.Load() != 2 || d.reserve.Load() != reserve || PreconnectHits() != hits || PreconnectMisses() != misses {
 +		t.Fatal("warm health call consumed/refilled app reserves or entered their metrics")
 +	}
 +
 +	// The next actual app request takes the original first spare, then refills.
 +	process(false)
 +	eventually(t, func() bool { return readyCount(p) == 2 })
-+	if PreconnectHits() != hits+1 || d.fresh.Load() != 3 || d.reserve.Load() != 3 || first.conn.(*trackedConn).closed.Load() != 1 || second.conn.(*trackedConn).closed.Load() != 0 {
++	if PreconnectHits() != hits+1 || d.fresh.Load() != fresh+1 || d.reserve.Load() != reserve+1 || first.conn.(*trackedConn).closed.Load() != 1 || second.conn.(*trackedConn).closed.Load() != 0 {
 +		t.Fatal("app reserve ownership/refill changed after health call")
 +	}
 +}
@@ -5897,6 +9493,382 @@
 +	}
 +}
 --- /dev/null
++++ b/proxy/vless/outbound/receive_room.go
+@@ -0,0 +1,65 @@
++package outbound
++
++import (
++	"net"
++	"sync/atomic"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/proxy"
++)
++
++// Android sets how much one connection may hold on the way to the phone by the kind of network: 16 MB on mobile data
++// but 2 MB on Wi-Fi, of which half to two thirds is real data. On a long line that loses packets (China to Tokyo or
++// Jakarta, 150-250 ms, 1 %) what came after a lost packet fills that room until the lost one is sent again, and the
++// server has to stop. A connection that has brought roomAfter bytes gets roomWanted instead, or what the phone allows;
++// a page or a chat never gets that far, so nothing changes for them. At most roomConns have it at a time, so a weak
++// phone never holds more than 16 MB this way. The window an app offers says no more than a phone on mobile data says
++// anyway, and the first packets stay as they were. 8 MB would be faster still on the longest lines (200 ms and 1 %: 40
++// against 33 Mbps), but what lies in the phone unread when a download is given up is the customer's data: 2 MB more than
++// before with 4 MB of room, 6 MB more with 8.
++const (
++	roomAfter  = 4 << 20
++	roomWanted = 4 << 20
++	roomConns  = 4
++)
++
++var (
++	roomy atomic.Int32   // connections that have the room now
++	widen = widenReceive // replaced by tests
++)
++
++// roomWriter counts what a server connection brings and widens it once.
++type roomWriter struct {
++	buf.Writer
++	conn net.Conn
++	left int
++	wide bool
++}
++
++func (w *roomWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	if w.left > 0 {
++		if w.left -= int(mb.Len()); w.left <= 0 {
++			w.widen()
++		}
++	}
++	return w.Writer.WriteMultiBuffer(mb)
++}
++
++func (w *roomWriter) widen() {
++	raw, _, _ := proxy.UnwrapRawConn(w.conn)
++	tcp, ok := raw.(*net.TCPConn)
++	if !ok {
++		return
++	}
++	if w.wide = roomy.Add(1) <= roomConns && widen(tcp, roomWanted); !w.wide {
++		roomy.Add(-1)
++	}
++}
++
++// done gives the place to another connection; the connection brings nothing any more.
++func (w *roomWriter) done() {
++	if w.wide {
++		w.wide = false
++		roomy.Add(-1)
++	}
++}
+--- /dev/null
++++ b/proxy/vless/outbound/receive_room_linux.go
+@@ -0,0 +1,53 @@
++package outbound
++
++import (
++	"net"
++
++	"golang.org/x/sys/unix"
++)
++
++// widenReceive lets the connection hold want bytes, or as much as the system lets an app ask for, when that is more than
++// it would give by itself. A size set by hand ends the kernel's own growth for that connection, so where the kernel's
++// own limit is unknown, a connection that has grown past half of it is left alone.
++func widenReceive(conn *net.TCPConn, want int) bool {
++	itself, room := receiveLimits(want)
++	if room <= itself {
++		return false
++	}
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		return false
++	}
++	wide := false
++	_ = raw.Control(func(fd uintptr) {
++		if has, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF); err != nil || has >= room || itself == 0 && has > room/2 {
++			return
++		}
++		if unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, room/2) == nil { // the kernel doubles it
++			// The window was held to the room there was when the connection began.
++			wide = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, room/2) == nil
++		}
++	})
++	return wide
++}
++
++// receiveLimits asks a socket that never connects: the most the kernel gives a connection by itself on the present
++// network (0: unknown, before Linux 4.18), and what it gives when want is asked for (net.core.rmem_max: 8 MB on many
++// phones, 256 KB on others). Apps may not read either from /proc.
++func receiveLimits(want int) (itself, asked int) {
++	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
++	if err != nil {
++		return 0, 0
++	}
++	defer unix.Close(fd)
++	const huge = 1 << 30 // cut to half of net.ipv4.tcp_rmem's last value
++	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVLOWAT, huge) == nil {
++		if n, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVLOWAT); err == nil && n < huge {
++			itself = 2 * n
++		}
++	}
++	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, want/2) == nil {
++		asked, _ = unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
++	}
++	return itself, asked
++}
+--- /dev/null
++++ b/proxy/vless/outbound/receive_room_linux_test.go
+@@ -0,0 +1,86 @@
++package outbound
++
++import (
++	"io"
++	"net"
++	"testing"
++
++	"golang.org/x/sys/unix"
++
++	"github.com/xtls/xray-core/common/buf"
++)
++
++func room(t *testing.T, conn *net.TCPConn) (n int) {
++	t.Helper()
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = raw.Control(func(fd uintptr) { n, err = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF) })
++	if err != nil {
++		t.Fatal(err)
++	}
++	return n
++}
++
++// Only a connection that has brought roomAfter bytes gets more room, once, and only where the system would give less by
++// itself and allows that much.
++func TestALongDownloadGetsMoreRoom(t *testing.T) {
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	conn, err := net.Dial("tcp4", listener.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	tcp, before := conn.(*net.TCPConn), room(t, conn.(*net.TCPConn))
++
++	itself, asked := receiveLimits(roomWanted)
++	w := &roomWriter{Writer: buf.Discard, conn: conn, left: roomAfter}
++	defer w.done()
++	write := func(n int) {
++		for ; n > 0; n -= buf.Size {
++			b := buf.New()
++			_, _ = b.ReadFullFrom(zeros{}, int32(min(n, buf.Size)))
++			if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	write(roomAfter - 1)
++	if got := room(t, tcp); got != before {
++		t.Fatalf("the room changed from %d to %d before the connection had brought enough", before, got)
++	}
++	write(1)
++	want := before
++	if asked > itself && asked > before && (itself > 0 || before <= asked/2) {
++		want = asked
++	}
++	if got := room(t, tcp); got != want {
++		t.Fatalf("room %d after a long download, want %d (by itself %d, asked %d)", got, want, itself, asked)
++	}
++	t.Logf("room %d -> %d (by itself %d, asked %d)", before, want, itself, asked)
++
++	// Less than the system gives anyway: left alone.
++	other, err := net.Dial("tcp4", listener.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer other.Close()
++	before = room(t, other.(*net.TCPConn))
++	if widenReceive(other.(*net.TCPConn), 8<<10) {
++		t.Fatal("widened although the system gives more by itself")
++	}
++	if got := room(t, other.(*net.TCPConn)); got != before {
++		t.Fatalf("room changed from %d to %d", before, got)
++	}
++}
++
++type zeros struct{}
++
++func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
++
++var _ io.Reader = zeros{}
+--- /dev/null
++++ b/proxy/vless/outbound/receive_room_other.go
+@@ -0,0 +1,8 @@
++//go:build !linux
++
++package outbound
++
++import "net"
++
++// widenReceive: Windows and macOS give a connection enough by themselves.
++func widenReceive(*net.TCPConn, int) bool { return false }
+--- /dev/null
++++ b/proxy/vless/outbound/receive_room_test.go
+@@ -0,0 +1,149 @@
++package outbound
++
++import (
++	"context"
++	gonet "net"
++	"slices"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/common/uuid"
++	"github.com/xtls/xray-core/proxy/vless"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// sizeServer is dialed over a real TCP connection, answers with size bytes and ends when the test says so.
++type sizeServer struct {
++	pipeServer
++	listener gonet.Listener
++	size     int
++	end      chan struct{}
++}
++
++func (s sizeServer) Dial(context.Context, xnet.Destination) (stat.Connection, error) {
++	near, err := gonet.Dial("tcp", s.listener.Addr().String())
++	if err != nil {
++		return nil, err
++	}
++	far, err := s.listener.Accept()
++	if err != nil {
++		return nil, err
++	}
++	go func() {
++		defer far.Close()
++		_, _ = far.Write(make([]byte, 2+s.size)) // version 0, no addons, the answer
++		<-s.end
++	}()
++	return near, nil
++}
++
++type countAll struct {
++	mu   sync.Mutex
++	n    int
++	want int
++	full chan struct{}
++}
++
++func (c *countAll) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.n += int(mb.Len()); c.n >= c.want && c.full != nil {
++		close(c.full)
++		c.full = nil
++	}
++	buf.ReleaseMulti(mb)
++	return nil
++}
++
++// Through the outbound itself, on every system: a connection asks for more room once it has brought roomAfter bytes and
++// not before, no more than roomConns have it at a time, and one that ends gives its place back.
++func TestOnlyLongDownloadsAskForRoom(t *testing.T) {
++	var mu sync.Mutex
++	var asked []int
++	defer func(was func(*gonet.TCPConn, int) bool) { widen = was }(widen)
++	widen = func(_ *gonet.TCPConn, want int) bool {
++		mu.Lock()
++		defer mu.Unlock()
++		asked = append(asked, want)
++		return true
++	}
++	listener, err := gonet.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	// start brings size bytes through a connection and leaves it open; the function it returns ends it.
++	start := func(size int) (end func()) {
++		h := &Handler{policyManager: quickPolicy{}, server: &protocol.ServerSpec{
++			Destination: xnet.TCPDestination(xnet.ParseAddress("198.51.100.1"), 443),
++			User:        &protocol.MemoryUser{Account: &vless.MemoryAccount{ID: protocol.NewID(uuid.New())}},
++		}}
++		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
++			Target: xnet.TCPDestination(xnet.ParseAddress("198.51.100.10"), 80),
++		}})
++		server := sizeServer{listener: listener, size: size, end: make(chan struct{})}
++		full, over := make(chan struct{}), make(chan struct{})
++		go func() {
++			defer close(over)
++			_ = h.Process(ctx, &transport.Link{Reader: &heldReader{hold: server.end}, Writer: &countAll{want: size, full: full}}, server)
++		}()
++		select {
++		case <-full:
++		case <-time.After(20 * time.Second):
++			t.Error("the answer did not come")
++		}
++		return func() {
++			close(server.end)
++			select {
++			case <-over:
++			case <-time.After(20 * time.Second):
++				t.Error("the connection did not end")
++			}
++			_ = h.Close()
++		}
++	}
++	asks := func() []int { mu.Lock(); defer mu.Unlock(); return slices.Clone(asked) }
++
++	start(roomAfter - 1)()
++	if got := asks(); len(got) != 0 {
++		t.Fatalf("a connection that brought less than roomAfter asked for room: %v", got)
++	}
++	var ends []func()
++	for range roomConns + 2 {
++		ends = append(ends, start(2*roomAfter))
++	}
++	if got := asks(); len(got) != roomConns || got[0] != roomWanted {
++		t.Fatalf("%d long downloads asked for %v, want %d times %d", len(ends), got, roomConns, roomWanted)
++	}
++	for _, end := range ends {
++		end()
++	}
++	if n := roomy.Load(); n != 0 {
++		t.Fatalf("%d places still taken after every connection ended", n)
++	}
++	start(roomAfter)()
++	if got := asks(); len(got) != roomConns+1 {
++		t.Fatalf("a download after the others ended did not ask for room: %v", got)
++	}
++}
++
++// heldReader gives a request, then nothing until the connection is over.
++type heldReader struct {
++	sent bool
++	hold <-chan struct{}
++}
++
++func (r *heldReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	if !r.sent {
++		r.sent = true
++		return buf.MultiBuffer{buf.FromBytes([]byte("ping"))}, nil
++	}
++	<-r.hold
++	return nil, context.Canceled
++}
+--- /dev/null
 +++ b/proxy/vless/outbound/site_names.go
 @@ -0,0 +1,46 @@
 +package outbound
@@ -6072,6 +10044,168 @@
 +		})
 +	}
 +}
+--- /dev/null
++++ b/transport/internet/connect_watch.go
+@@ -0,0 +1,77 @@
++package internet
++
++import (
++	"context"
++	"errors"
++	"net"
++	"runtime"
++	"sync/atomic"
++	"syscall"
++)
++
++// ConnectWatch tells an embedder whether the TCP connections dialed for a context came about at all (Rantau: the
++// engine's health check says "dial" for a server that takes none, which waiting does not change, unlike a slow one or
++// one that does not know the device yet). Put it in the context with ContextWithConnectWatch.
++type ConnectWatch struct{ started, connected, other atomic.Bool }
++
++type connectWatchKey struct{}
++
++func ContextWithConnectWatch(ctx context.Context, watch *ConnectWatch) context.Context {
++	return context.WithValue(ctx, connectWatchKey{}, watch)
++}
++
++func connectWatchFrom(ctx context.Context) *ConnectWatch {
++	watch, _ := ctx.Value(connectWatchKey{}).(*ConnectWatch)
++	return watch
++}
++
++// NoConnection: something was dialed and no TCP handshake has completed: every try so far was refused or has had no
++// answer (one still under way counts as that). False when a try failed for a reason of this device's own (no network
++// or no route, no permission, no free port or address), which says nothing about the other side.
++func (w *ConnectWatch) NoConnection() bool {
++	return w.started.Load() && !w.connected.Load() && !w.other.Load()
++}
++
++func (w *ConnectWatch) begin() {
++	if w != nil {
++		w.started.Store(true)
++	}
++}
++
++func (w *ConnectWatch) end(err error) {
++	switch {
++	case w == nil:
++	case err == nil:
++		w.connected.Store(true)
++	case !notAnswered(err):
++		w.other.Store(true)
++	}
++}
++
++// notAnswered: the connection failed for want of the other side, or its dial was ended while it waited. "Network is
++// unreachable" and "no route to host" are the device's own: it has no network yet, or no way out of it.
++func notAnswered(err error) bool {
++	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
++		return true
++	}
++	var timeout net.Error
++	if errors.As(err, &timeout) && timeout.Timeout() {
++		return true
++	}
++	var errno syscall.Errno
++	if !errors.As(err, &errno) {
++		return false
++	}
++	if runtime.GOOS == "windows" { // Winsock's own numbers; the names in syscall are Go's inventions there
++		switch errno {
++		case 10054, 10060, 10061: // WSAECONNRESET, WSAETIMEDOUT, WSAECONNREFUSED
++			return true
++		}
++		return false
++	}
++	switch errno {
++	case syscall.ECONNRESET, syscall.ETIMEDOUT, syscall.ECONNREFUSED:
++		return true
++	}
++	return false
++}
+--- /dev/null
++++ b/transport/internet/connect_watch_test.go
+@@ -0,0 +1,79 @@
++package internet
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"os"
++	"runtime"
++	"syscall"
++	"testing"
++
++	xnet "github.com/xtls/xray-core/common/net"
++)
++
++func TestConnectWatch(t *testing.T) {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	to := xnet.DestinationFromAddr(ln.Addr())
++	watch := new(ConnectWatch)
++	ctx := ContextWithConnectWatch(context.Background(), watch)
++	if watch.NoConnection() {
++		t.Fatal("nothing was dialed yet")
++	}
++	dial := func(ctx context.Context) error {
++		conn, err := (&DefaultSystemDialer{}).Dial(ctx, nil, to, nil)
++		if err == nil {
++			conn.Close()
++		}
++		return err
++	}
++	watch.begin()
++	if !watch.NoConnection() {
++		t.Fatal("a dial without an answer so far")
++	}
++	if err := dial(ctx); err != nil || watch.NoConnection() {
++		t.Fatal("connected", err)
++	}
++	ln.Close()
++	if err := dial(ctx); err == nil || watch.NoConnection() {
++		t.Fatal("one connection was made, whatever came after", err)
++	}
++	*watch = ConnectWatch{}
++	if err := dial(ctx); err == nil || !watch.NoConnection() {
++		t.Fatal("refused", err)
++	}
++	if err := dial(context.Background()); err == nil { // no watch: nothing to tell
++		t.Fatal("connected to a closed port")
++	}
++	refused, unreachable, noRoute := syscall.ECONNREFUSED, syscall.ENETUNREACH, syscall.EHOSTUNREACH
++	if runtime.GOOS == "windows" {
++		refused, unreachable, noRoute = 10061, 10051, 10065
++	}
++	for _, c := range []struct {
++		err  error
++		want bool
++	}{
++		{refused, true}, {unreachable, false}, {noRoute, false},
++		{os.ErrDeadlineExceeded, true}, {context.Canceled, true}, {fmt.Errorf("dial: %w", context.DeadlineExceeded), true},
++		{syscall.EPERM, false}, {syscall.EADDRNOTAVAIL, false}, {errors.New("failed to apply external controller"), false},
++	} {
++		*watch = ConnectWatch{}
++		watch.begin()
++		watch.end(&net.OpError{Op: "dial", Err: c.err})
++		if watch.NoConnection() != c.want {
++			t.Errorf("%v: %v", c.err, !c.want)
++		}
++	}
++	// One try without a network, the next without an answer: not the server's failure either.
++	*watch = ConnectWatch{}
++	watch.begin()
++	watch.end(&net.OpError{Op: "dial", Err: unreachable})
++	watch.begin()
++	if watch.NoConnection() {
++		t.Error("a device that had no network a moment ago")
++	}
++}
 --- a/transport/internet/finalmask/noise/lua.go
 +++ b/transport/internet/finalmask/noise/lua.go
 @@ -1,3 +1,5 @@
@@ -6134,6 +10268,216 @@
  package noise
  
  import (
+--- a/transport/internet/finalmask/sudoku/sudoku_test.go
++++ b/transport/internet/finalmask/sudoku/sudoku_test.go
+@@ -42,6 +42,7 @@
+ 	"github.com/xtls/xray-core/transport/internet/reality"
+ 	splithttp "github.com/xtls/xray-core/transport/internet/splithttp"
+ 	transtcp "github.com/xtls/xray-core/transport/internet/tcp"
++	_ "github.com/xtls/xray-core/transport/internet/tcp/listen"
+ 	xtls "github.com/xtls/xray-core/transport/internet/tls"
+ 	"google.golang.org/protobuf/proto"
+ )
+--- /dev/null
++++ b/transport/internet/gone_address.go
+@@ -0,0 +1,82 @@
++package internet
++
++import (
++	"net"
++	"net/netip"
++	"runtime"
++	"sync"
++	"weak"
++)
++
++// Rantau: a TCP connection from an address the computer no longer has (Wi-Fi changed, a cable pulled) is dead, but
++// macOS does not end it: it keeps what is written and waits for the address to come back, so an app's download or
++// page through the tunnel hung until the app gave up. Android's system closes such connections itself. The engine calls
++// CloseGoneAddresses when the desktop apps report another network; the apps' connections then end at once and they
++// open new ones through the new network.
++//
++// The connections are kept as weak pointers: remembering one neither keeps it alive nor wraps it (splicing and the
++// socket options need the real *net.TCPConn).
++var openConns = struct {
++	sync.Mutex
++	conns map[weak.Pointer[net.TCPConn]]struct{}
++}{conns: map[weak.Pointer[net.TCPConn]]struct{}{}}
++
++// rememberConns: not on Android, where the system does it and does not let apps list addresses.
++var rememberConns = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
++
++// interfaceAddrs is replaced by tests.
++var interfaceAddrs = net.InterfaceAddrs
++
++func rememberConn(conn net.Conn) {
++	tcp, ok := conn.(*net.TCPConn)
++	if !ok || !rememberConns {
++		return
++	}
++	pointer := weak.Make(tcp)
++	openConns.Lock()
++	openConns.conns[pointer] = struct{}{}
++	openConns.Unlock()
++	runtime.AddCleanup(tcp, func(pointer weak.Pointer[net.TCPConn]) {
++		openConns.Lock()
++		delete(openConns.conns, pointer)
++		openConns.Unlock()
++	}, pointer)
++}
++
++// CloseGoneAddresses closes the TCP connections this process dialed from an address no interface has any more, and
++// says how many. Nothing is closed when the addresses cannot be read. Nothing can reach the network from an address
++// that is gone, so nothing is seen of it there.
++func CloseGoneAddresses() int {
++	openConns.Lock()
++	open := make([]*net.TCPConn, 0, len(openConns.conns))
++	for pointer := range openConns.conns {
++		if conn := pointer.Value(); conn != nil {
++			open = append(open, conn)
++		}
++	}
++	openConns.Unlock()
++	if len(open) == 0 {
++		return 0
++	}
++	addrs, err := interfaceAddrs()
++	if err != nil || len(addrs) == 0 {
++		return 0
++	}
++	have := make(map[netip.Addr]bool, len(addrs))
++	for _, addr := range addrs {
++		if prefix, err := netip.ParsePrefix(addr.String()); err == nil {
++			have[prefix.Addr().Unmap().WithZone("")] = true
++		}
++	}
++	closed := 0
++	for _, conn := range open {
++		local, ok := conn.LocalAddr().(*net.TCPAddr)
++		if !ok || have[local.AddrPort().Addr().Unmap().WithZone("")] {
++			continue
++		}
++		if conn.Close() == nil { // an error: it was closed already
++			closed++
++		}
++	}
++	return closed
++}
+--- /dev/null
++++ b/transport/internet/gone_address_test.go
+@@ -0,0 +1,112 @@
++package internet
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"runtime"
++	"testing"
++	"time"
++
++	xnet "github.com/xtls/xray-core/common/net"
++)
++
++func remembered() int {
++	openConns.Lock()
++	defer openConns.Unlock()
++	return len(openConns.conns)
++}
++
++func TestCloseGoneAddresses(t *testing.T) {
++	defer func(on bool, list func() ([]net.Addr, error)) { rememberConns, interfaceAddrs = on, list }(rememberConns, interfaceAddrs)
++	rememberConns = true
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	go func() {
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func() { _, _ = io.Copy(conn, conn); conn.Close() }()
++		}
++	}()
++	dial := func() net.Conn {
++		conn, err := (&DefaultSystemDialer{}).Dial(context.Background(), nil, xnet.DestinationFromAddr(ln.Addr()), nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, ok := conn.(*net.TCPConn); !ok {
++			t.Fatalf("a wrapped connection: %T", conn)
++		}
++		return conn
++	}
++	conn, closed := dial(), dial()
++	closed.Close()
++	ended := make(chan error, 1)
++	go func() { _, err := conn.Read(make([]byte, 1)); ended <- err }()
++
++	addrs := func(list ...string) func() ([]net.Addr, error) {
++		return func() (out []net.Addr, err error) {
++			for _, s := range list {
++				ip, n, err := net.ParseCIDR(s)
++				if err != nil {
++					t.Fatal(err)
++				}
++				out = append(out, &net.IPNet{IP: ip, Mask: n.Mask})
++			}
++			return out, nil
++		}
++	}
++	for name, list := range map[string]func() ([]net.Addr, error){
++		"the address is there": addrs("192.168.1.7/24", "127.0.0.1/8"),
++		"unknown":              func() ([]net.Addr, error) { return nil, errors.New("refused") },
++		"none":                 addrs(),
++	} {
++		interfaceAddrs = list
++		if n := CloseGoneAddresses(); n != 0 {
++			t.Fatalf("%s: %d closed", name, n)
++		}
++	}
++	if _, err := conn.Write([]byte("x")); err != nil {
++		t.Fatal(err)
++	}
++	if err := <-ended; err != nil { // the echo's byte
++		t.Fatal(err)
++	}
++	go func() { _, err := conn.Read(make([]byte, 1)); ended <- err }()
++	interfaceAddrs = addrs("10.0.0.5/24", "fe80::1/64")
++	if n := CloseGoneAddresses(); n != 1 {
++		t.Fatalf("%d closed, not the one that was open", n)
++	}
++	select {
++	case err := <-ended:
++		if !errors.Is(err, net.ErrClosed) {
++			t.Fatal(err)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("the reader still waits")
++	}
++	if n := CloseGoneAddresses(); n != 0 {
++		t.Fatalf("closed again: %d", n)
++	}
++
++	// Connections nobody holds any more are forgotten.
++	func() {
++		for range 20 {
++			dial().Close()
++		}
++	}()
++	conn, closed = nil, nil
++	for try := 0; remembered() > 0; try++ {
++		if try == 100 {
++			t.Fatalf("%d connections remembered after they were gone", remembered())
++		}
++		runtime.GC()
++		time.Sleep(20 * time.Millisecond)
++	}
++}
 --- /dev/null
 +++ b/transport/internet/interface_cache.go
 @@ -0,0 +1,81 @@
@@ -6652,6 +10996,308 @@
  				return NewBindError(errors.New("failed to set IPV6_UNICAST_IF").Base(err))
  			}
  			if ip := net.ParseIP(host); ip != nil && ip.IsMulticast() && isUDPSocket(network) {
+--- a/transport/internet/system_dialer.go
++++ b/transport/internet/system_dialer.go
+@@ -93,7 +93,12 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
+ 				return nil
+ 			}
+ 		}
+-		packetConn, err := lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())
++		var packetConn net.PacketConn
++		if runtime.GOOS == "darwin" && srcAddr.String() == "0.0.0.0:0" {
++			packetConn, err = listenOnOwnPort(ctx, &lc)
++		} else {
++			packetConn, err = lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())
++		}
+ 		var bindErr *BindError
+ 		if err != nil && runtime.GOOS == "windows" && go_errors.As(err, &bindErr) {
+ 			// Keep dual-stack UDP when possible. If the interface cannot bind both
+@@ -168,7 +173,38 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
+ 		}
+ 	}
+ 
+-	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
++	watch := connectWatchFrom(ctx)
++	watch.begin()
++	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
++	watch.end(err)
++	if err == nil {
++		rememberConn(conn) // CloseGoneAddresses
++	}
++	return conn, err
++}
++
++// listenOnOwnPort opens a dual-stack UDP socket for an IPv4 destination on a port that no other socket has. macOS
++// takes its port from those that no IPv6 socket has, so it can be one that another program's IPv4 socket has: that
++// program then gets the answers meant for this socket. An IPv4 socket would be given a port of its own, but not keep
++// it: a dual-stack socket another program opens later can get the same one, and then that program hears nothing. So an
++// IPv4 socket finds the port and holds it until the dual-stack one has it.
++func listenOnOwnPort(ctx context.Context, lc *net.ListenConfig) (net.PacketConn, error) {
++	for range 4 {
++		holder, err := net.ListenUDP("udp4", nil)
++		if err != nil {
++			break
++		}
++		conn, err := lc.ListenPacket(ctx, "udp", holder.LocalAddr().String())
++		holder.Close()
++		if err == nil {
++			return conn, nil
++		}
++		// some IPv6 socket has the port: try another one. Anything else, such as no descriptor for a second socket: as before
++		if !go_errors.Is(err, syscall.EADDRINUSE) {
++			break
++		}
++	}
++	return lc.ListenPacket(ctx, "udp", "0.0.0.0:0")
+ }
+ 
+ func (d *DefaultSystemDialer) DestIpAddress() net.IP {
+--- /dev/null
++++ b/transport/internet/system_dialer_darwin_test.go
+@@ -0,0 +1,104 @@
++package internet_test
++
++import (
++	"context"
++	gonet "net"
++	"os"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
++)
++
++// TestDialedUDPPortIsNobodyElses opens many sockets of other programs before and after the ones dialed here: macOS
++// gives a dual-stack socket the port of an IPv4 one opened earlier, and what comes to that port to the IPv4 one.
++func TestDialedUDPPortIsNobodyElses(t *testing.T) {
++	const others, dials = 1000, 200 // of the 16,384 ports: without a port of its own about 12 dials share one
++	taken := map[int]string{}
++	open := func(network string) int {
++		conn, err := gonet.ListenPacket(network, ":0")
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { conn.Close() })
++		return conn.LocalAddr().(*gonet.UDPAddr).Port
++	}
++	for range others {
++		taken[open("udp4")] = "IPv4"
++		taken[open("udp6")] = "IPv6"
++	}
++
++	echo, err := gonet.ListenPacket("udp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer echo.Close()
++	go func() {
++		b := make([]byte, 64)
++		for {
++			n, from, err := echo.ReadFrom(b)
++			if err != nil {
++				return
++			}
++			echo.WriteTo(b[:n], from)
++		}
++	}()
++
++	dialed := map[int]bool{}
++	for range dials {
++		conn, err := internet.DialSystem(context.Background(), net.DestinationFromAddr(echo.LocalAddr()), nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer conn.Close()
++		port := conn.LocalAddr().(*gonet.UDPAddr).Port
++		dialed[port] = true
++		if other := taken[port]; other != "" {
++			t.Errorf("port %d is also that of another program's %s socket", port, other)
++		}
++		conn.Write([]byte("hello"))
++		conn.SetReadDeadline(time.Now().Add(time.Second))
++		if n, err := conn.Read(make([]byte, 64)); n != 5 || err != nil {
++			t.Errorf("port %d: no answer (%v)", port, err)
++		}
++	}
++	for range others {
++		for _, network := range []string{"udp4", "udp6", "udp"} {
++			if port := open(network); dialed[port] {
++				t.Errorf("another program's %s socket got the port %d of a dialed one", network, port)
++			}
++		}
++	}
++}
++
++// TestDialedUDPTakesTheLastDescriptor: the socket that holds the port needs a descriptor for a moment. A flow for which
++// there is only one goes on without it.
++func TestDialedUDPTakesTheLastDescriptor(t *testing.T) {
++	var limit syscall.Rlimit
++	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
++		t.Fatal(err)
++	}
++	low := limit
++	low.Cur = 256
++	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low); err != nil {
++		t.Fatal(err)
++	}
++	defer syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit)
++	var last *os.File
++	for {
++		f, err := os.Open(os.DevNull)
++		if err != nil {
++			break
++		}
++		defer f.Close()
++		last = f
++	}
++	last.Close()
++	conn, err := internet.DialSystem(context.Background(), net.UDPDestination(net.LocalHostIP, 9), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn.Close()
++}
+--- a/transport/internet/tcp/hub.go
++++ b/transport/internet/tcp/hub.go
+@@ -7,7 +7,6 @@
+ 	"time"
+ 
+ 	goreality "github.com/xtls/reality"
+-	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/transport/internet"
+@@ -128,7 +127,3 @@
+ func (v *Listener) Close() error {
+ 	return v.listener.Close()
+ }
+-
+-func init() {
+-	common.Must(internet.RegisterTransportListener(protocolName, ListenTCP))
+-}
+--- /dev/null
++++ b/transport/internet/tcp/listen/listen.go
+@@ -0,0 +1,14 @@
++// Package listen registers the TCP listener (tcp.ListenTCP) for inbounds. It is a package of its own so that a
++// program that only dials over TCP, as the Rantau VPN engine does, links neither the listener nor the server
++// sides of REALITY and TLS that it brings in. main/distro/all imports it, so Xray itself listens as before.
++package listen
++
++import (
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/tcp"
++)
++
++func init() {
++	common.Must(internet.RegisterTransportListener("tcp", tcp.ListenTCP))
++}
+--- /dev/null
++++ b/transport/internet/tls/bundle.go
+@@ -0,0 +1,26 @@
++//go:build xray_tls_bundle
++
++package tls
++
++import (
++	"crypto/x509"
++	"sync"
++
++	"golang.org/x/crypto/x509roots/fallback/bundle"
++)
++
++var bundleCertPool = sync.OnceValue(func() *x509.CertPool {
++	pool := x509.NewCertPool()
++	for r := range bundle.Roots() {
++		cert, err := x509.ParseCertificate(r.Certificate)
++		if err != nil {
++			continue
++		}
++		if r.Constraint != nil {
++			pool.AddCertWithConstraint(cert, r.Constraint)
++		} else {
++			pool.AddCert(cert)
++		}
++	}
++	return pool
++})
+--- /dev/null
++++ b/transport/internet/tls/bundle_off.go
+@@ -0,0 +1,17 @@
++//go:build !xray_tls_bundle
++
++package tls
++
++import (
++	"crypto/x509"
++	"sync"
++)
++
++// Rantau: the CA bundle that Xray's TLS security trusts when it is not told to use the system's roots
++// (golang.org/x/crypto/x509roots/fallback/bundle, 0.13 MB) is left out unless built with -tags xray_tls_bundle
++// (bundle.go), as the engine never uses Xray's TLS security (its server connection is REALITY). The pool is
++// empty instead, so such a connection trusts only the certificates its configuration names, and fails
++// otherwise: it never trusts more than with the bundle.
++var bundleCertPool = sync.OnceValue(func() *x509.CertPool {
++	return x509.NewCertPool()
++})
+--- /dev/null
++++ b/transport/internet/tls/bundle_off_test.go
+@@ -0,0 +1,19 @@
++//go:build !xray_tls_bundle
++
++package tls
++
++import (
++	"crypto/x509"
++	"testing"
++)
++
++// Without -tags xray_tls_bundle, a TLS connection told not to use the system's roots trusts no CA but the ones
++// its configuration names (bundle_off.go).
++func TestTheBundleNeedsItsTag(t *testing.T) {
++	if pool := (&Config{}).GetTLSConfig().RootCAs; pool == nil || !pool.Equal(x509.NewCertPool()) {
++		t.Fatal("the TLS settings trust a CA bundle built without the xray_tls_bundle tag")
++	}
++	if pool := (&Config{UseSystemCa: true}).GetTLSConfig().RootCAs; pool == nil || pool.Equal(x509.NewCertPool()) {
++		t.Fatal("the TLS settings told to use the system's roots have none")
++	}
++}
+--- a/transport/internet/tls/config.go
++++ b/transport/internet/tls/config.go
+@@ -19,7 +19,6 @@
+ 	"github.com/xtls/xray-core/common/platform/filesystem"
+ 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+ 	"github.com/xtls/xray-core/transport/internet"
+-	"golang.org/x/crypto/x509roots/fallback/bundle"
+ )
+ 
+ var globalSessionCache = tls.NewLRUClientSessionCache(128)
+@@ -580,22 +579,6 @@
+ 	return certNotFound, nil
+ }
+ 
+-var bundleCertPool = sync.OnceValue(func() *x509.CertPool {
+-	pool := x509.NewCertPool()
+-	for r := range bundle.Roots() {
+-		cert, err := x509.ParseCertificate(r.Certificate)
+-		if err != nil {
+-			continue
+-		}
+-		if r.Constraint != nil {
+-			pool.AddCertWithConstraint(cert, r.Constraint)
+-		} else {
+-			pool.AddCert(cert)
+-		}
+-	}
+-	return pool
+-})
+-
+ var systemCertPool = sync.OnceValue(func() *x509.CertPool {
+ 	pool, err := x509.SystemCertPool()
+ 	if err != nil {
 --- a/transport/internet/tls/ech.go
 +++ b/transport/internet/tls/ech.go
 @@ -1,26 +1,17 @@
@@ -7227,6 +11873,133 @@
  		for _, b := range mb {
  			if b.UDP != nil {
  				dest = *b.UDP
+--- a/transport/internet/udp/hub_darwin.go
++++ b/transport/internet/udp/hub_darwin.go
+@@ -4,10 +4,6 @@
+ package udp
+ 
+ import (
+-	"bytes"
+-	"encoding/gob"
+-	"io"
+-
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/transport/internet"
+@@ -15,11 +11,15 @@
+ 
+ // RetrieveOriginalDest from stored laddr, caddr
+ func RetrieveOriginalDest(oob []byte) net.Destination {
+-	dec := gob.NewDecoder(bytes.NewBuffer(oob))
+-	var la, ra net.UDPAddr
+-	dec.Decode(&la)
+-	dec.Decode(&ra)
+-	ip, port, err := internet.OriginalDst(&la, &ra)
++	la, rest, ok := readUDPAddr(oob)
++	if !ok {
++		return net.Destination{}
++	}
++	ra, _, ok := readUDPAddr(rest)
++	if !ok {
++		return net.Destination{}
++	}
++	ip, port, err := internet.OriginalDst(la, ra)
+ 	if err != nil {
+ 		return net.Destination{}
+ 	}
+@@ -29,8 +29,6 @@
+ // ReadUDPMsg stores laddr, caddr for later use
+ func ReadUDPMsg(conn *net.UDPConn, payload []byte, oob []byte) (int, int, int, *net.UDPAddr, error) {
+ 	nBytes, addr, err := conn.ReadFromUDP(payload)
+-	var buf bytes.Buffer
+-	enc := gob.NewEncoder(&buf)
+ 	udpAddr, ok := conn.LocalAddr().(*net.UDPAddr)
+ 	if !ok {
+ 		return 0, 0, 0, nil, errors.New("invalid local address")
+@@ -38,9 +36,33 @@
+ 	if addr == nil {
+ 		return 0, 0, 0, nil, errors.New("invalid remote address")
+ 	}
+-	enc.Encode(udpAddr)
+-	enc.Encode(addr)
+-	var reader io.Reader = &buf
+-	noob, _ := reader.Read(oob)
+-	return nBytes, noob, 0, addr, err
++	stored := appendUDPAddr(appendUDPAddr(oob[:0], udpAddr), addr)
++	if len(stored) > len(oob) { // did not fit: not stored, as before when oob was too short
++		return nBytes, 0, 0, addr, err
++	}
++	return nBytes, len(stored), 0, addr, err
+ }
++
++// appendUDPAddr adds a to b as the length of its IP, the IP, its port and its zone (with its length)
++// (2026-12-10, Rantau: in place of encoding/gob, which only this used, so it is no longer linked)
++func appendUDPAddr(b []byte, a *net.UDPAddr) []byte {
++	b = append(b, byte(len(a.IP)))
++	b = append(b, a.IP...)
++	b = append(b, byte(a.Port>>8), byte(a.Port), byte(len(a.Zone)))
++	return append(b, a.Zone...)
++}
++
++func readUDPAddr(b []byte) (*net.UDPAddr, []byte, bool) {
++	if len(b) < 1 || len(b) < 1+int(b[0])+3 {
++		return nil, nil, false
++	}
++	n := int(b[0])
++	a := &net.UDPAddr{IP: append(net.IP(nil), b[1:1+n]...), Port: int(b[1+n])<<8 | int(b[2+n])}
++	b = b[3+n:]
++	z := int(b[0])
++	if len(b) < 1+z {
++		return nil, nil, false
++	}
++	a.Zone = string(b[1 : 1+z])
++	return a, b[1+z:], true
++}
+--- /dev/null
++++ b/transport/internet/udp/hub_darwin_test.go
+@@ -0,0 +1,42 @@
++//go:build darwin
++
++package udp
++
++import (
++	"testing"
++
++	"github.com/xtls/xray-core/common/net"
++)
++
++// The listener keeps a datagram's local and remote address for RetrieveOriginalDest without encoding/gob (Rantau)
++func TestStoredAddressesReadBack(t *testing.T) {
++	for _, c := range [][2]*net.UDPAddr{
++		{{IP: net.ParseIP("127.0.0.1").To4(), Port: 53}, {IP: net.ParseIP("198.51.100.7").To4(), Port: 65535}},
++		{{IP: net.ParseIP("fe80::1"), Port: 5353, Zone: "en0"}, {IP: net.ParseIP("2001:db8::2"), Port: 1}},
++	} {
++		stored := appendUDPAddr(appendUDPAddr(nil, c[0]), c[1])
++		la, rest, ok := readUDPAddr(stored)
++		if !ok {
++			t.Fatal("local address not read back")
++		}
++		ra, rest, ok := readUDPAddr(rest)
++		if !ok || len(rest) != 0 {
++			t.Fatal("remote address not read back")
++		}
++		for i, got := range []*net.UDPAddr{la, ra} {
++			if got.String() != c[i].String() {
++				t.Errorf("read back %v, stored %v", got, c[i])
++			}
++		}
++		for n := 0; n < len(stored); n++ {
++			if _, rest, ok := readUDPAddr(stored[:n]); ok {
++				if _, _, ok := readUDPAddr(rest); ok {
++					t.Errorf("%d of %d bytes read back as two addresses", n, len(stored))
++				}
++			}
++		}
++	}
++	if got := RetrieveOriginalDest(nil); got.IsValid() {
++		t.Errorf("nothing stored gave %v", got)
++	}
++}
 --- /dev/null
 +++ b/transport/internet/udp/reconnect_test.go
 @@ -0,0 +1,66 @@

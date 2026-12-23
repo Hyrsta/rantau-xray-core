@@ -2,8 +2,10 @@
 
 This is the source of Xray-core [v26.10.31](https://github.com/XTLS/Xray-core/tree/v26.10.31) (commit
 `a4a3dff5b20c2faae567b742c172c7b95e75c083`, Go module version
-`v1.260327.1-0.20261031132019-a4a3dff5b20c`) used by Rantau VPN. Tag `v26.10.31-rantau.15` supplies the
-source built into Android, macOS and Windows 2.2.57 and the releases after them that name it, until a newer tag.
+`v1.260327.1-0.20261031132019-a4a3dff5b20c`) used by Rantau VPN. Tag `v26.10.31-rantau.16` supplies the
+source built into Android, macOS and Windows 2.2.65 and the releases after them that name it, until a newer tag.
+It differs from `.15` only in the changes marked "since `.16`" below.
+`v26.10.31-rantau.15` supplies Android, macOS and Windows 2.2.57 up to 2.2.64.
 It differs from `.14` only in the lighter start, fewer wake-ups and smaller memory described below.
 `v26.10.31-rantau.14` supplies the exact source built into Android, macOS and Windows 2.2.55 and 2.2.56 (their
 licence notices name `.13`, which lacks these changes). It differs from `.13` only in the faster Smart mode
@@ -43,6 +45,36 @@ Nothing is left out: since v26.9.30 Xray no longer uses the GPL-licensed
 [sing](https://github.com/SagerNet/sing) library, so Shadowsocks 2022 and the rest of the original are
 included as they are.
 
+- **Steadier connections** (since `.16`). A request takes whichever connection to the server is ready first, its own or
+  a reserve one, and a dial that was replaced, or that its request left behind, finishes its handshake instead of
+  breaking off; nothing is dialed after a stop (`proxy/vless/outbound/preconnect.go`, `dial_observer.go`).
+  `internet.CloseGoneAddresses` (`transport/internet/gone_address.go`, called by the embedder) ends the connections
+  dialed from an address the computer no longer has, on macOS and Windows. `internet.ConnectWatch`
+  (`connect_watch.go`) tells the embedder whether a server took a TCP connection at all, and
+  `outbound.LargeTransferBytes` (`large_transfers.go`) whether anything larger than 20 KB moves through it.
+  A read that fails is reported as an error instead of being waited on (`common/buf/readv_*.go`), so a download whose
+  connection breaks ends instead of hanging.
+- **A connection starts with its lookup** (since `.16`, `proxy/vless/outbound/preconnect.go`, `app/dns/question_observer.go`).
+  A question to a resolver behind the server starts the dial for the request that follows it, at most 8 at a time; that
+  request waits for the dial for a limited time instead of making its own. Names answered from the cache, blocked or sent
+  directly start nothing.
+- **A failed lookup is not served past its lifetime** (since `.16`, `app/dns/nameserver_cached.go`). With stale answers on,
+  only addresses are given while the name is asked again.
+- **A direct UDP flow has a port of its own on macOS** (since `.16`, `transport/internet/system_dialer.go`). macOS can give a
+  socket for IPv6 and IPv4 together the port of another program's IPv4 socket, which then gets the answers. An IPv4 socket
+  now finds the port and holds it until that socket has it.
+- **A silent TCP connection is kept for the whole `connIdle`; a UDP flow for at most 300 seconds** (since `.16`,
+  `features/policy/policy.go`), so that a long `connIdle` does not keep UDP flows, whose end nothing announces.
+- **A tunnel that cannot loop** (since `.16`, `proxy/tun`, opt-in per instance with `WithTCPRefusal` and `WithMaxFlows`).
+  A TCP connection from inside the tunnel to the engine's own server is answered with a reset, and there is a
+  ceiling on the connections and UDP flows the handler has at once.
+- **Room for long downloads on Android** (since `.16`, `proxy/vless/outbound/receive_room*.go`). A connection that has
+  brought 4 MB may hold 4 MB on the way to the phone, or what the phone allows; at most four at a time.
+- **Less work and memory** (since `.16`). DNS clients with the same rules share them and a live cached answer is given
+  without a race (`app/dns`); log lines build their arguments only when the log takes them; released buffers and the
+  TUN stack's packet headers need no allocation (`common/bytespool`, `common/buf`, `proxy/tun`). The TCP listener is a
+  package of its own (`transport/internet/tcp/listen`), the CA bundle of the TLS security is linked only with
+  `-tags xray_tls_bundle`, and macOS no longer links `encoding/gob`.
 - **Lighter start, fewer wake-ups, less memory** (since `.15`).
   `core.WithBuiltApps` (`core/built_apps.go`, opt-in per instance): an instance takes App settings already built
   in the same process as they are, instead of encoding them and decoding them again; a caller that does not use it

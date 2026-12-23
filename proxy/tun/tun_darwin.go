@@ -15,7 +15,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/bytespool"
 	xerrors "github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/platform"
 	"golang.org/x/net/route"
@@ -280,14 +280,15 @@ func (t *DarwinTun) WritePacket(header, payload []byte) error {
 		return xerrors.New("not an ip packet")
 	}
 
-	// request memory to write from reusable buffer pool
-	b := buf.NewWithSize(int32(utunHeaderSize + len(header) + len(payload)))
-	defer b.Release()
-	b.Extend(utunHeaderSize)[3] = family
-	_, _ = b.Write(header)
-	_, _ = b.Write(payload)
+	// request memory to write from reusable buffer pool (the bytes alone: a Buffer would be one allocation for
+	// each packet, Rantau)
+	size := utunHeaderSize + len(header) + len(payload)
+	b := bytespool.Alloc(int32(size))
+	defer bytespool.Free(b)
+	b[0], b[1], b[2], b[3] = 0, 0, 0, family
+	copy(b[utunHeaderSize+copy(b[utunHeaderSize:], header):], payload)
 
-	_, err := t.tunFile.Write(b.Bytes())
+	_, err := t.tunFile.Write(b[:size])
 	return err
 }
 

@@ -241,8 +241,10 @@ func TestHealthDialLeavesColdAndWarmAppReservesUntouched(t *testing.T) {
 		t.Fatal("app demand did not initialize its reserve")
 	}
 	eventually(t, func() bool { return readyCount(p) == 2 })
-	if d.fresh.Load() != 2 || d.reserve.Load() != 2 {
-		t.Fatalf("unexpected app demand dials: fresh=%d reserve=%d", d.fresh.Load(), d.reserve.Load())
+	// Three more: its own and two spares, or three spares when one was ready before its own dial began.
+	fresh, reserve := d.fresh.Load(), d.reserve.Load()
+	if fresh+reserve != 4 || reserve != 2 && reserve != 3 {
+		t.Fatalf("unexpected app demand dials: fresh=%d reserve=%d", fresh, reserve)
 	}
 	p.mu.Lock()
 	first, second := p.ready[0], p.ready[1]
@@ -253,14 +255,14 @@ func TestHealthDialLeavesColdAndWarmAppReservesUntouched(t *testing.T) {
 	p.mu.Lock()
 	untouched := len(p.ready) == 2 && p.ready[0] == first && p.ready[1] == second && p.inFlight == 0
 	p.mu.Unlock()
-	if !untouched || d.fresh.Load() != 3 || d.health.Load() != 2 || d.reserve.Load() != 2 || PreconnectHits() != hits || PreconnectMisses() != misses {
+	if !untouched || d.fresh.Load() != fresh+1 || d.health.Load() != 2 || d.reserve.Load() != reserve || PreconnectHits() != hits || PreconnectMisses() != misses {
 		t.Fatal("warm health call consumed/refilled app reserves or entered their metrics")
 	}
 
 	// The next actual app request takes the original first spare, then refills.
 	process(false)
 	eventually(t, func() bool { return readyCount(p) == 2 })
-	if PreconnectHits() != hits+1 || d.fresh.Load() != 3 || d.reserve.Load() != 3 || first.conn.(*trackedConn).closed.Load() != 1 || second.conn.(*trackedConn).closed.Load() != 0 {
+	if PreconnectHits() != hits+1 || d.fresh.Load() != fresh+1 || d.reserve.Load() != reserve+1 || first.conn.(*trackedConn).closed.Load() != 1 || second.conn.(*trackedConn).closed.Load() != 0 {
 		t.Fatal("app reserve ownership/refill changed after health call")
 	}
 }

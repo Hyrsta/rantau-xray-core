@@ -222,3 +222,18 @@ func BenchmarkWriteByte8(b *testing.B) {
 		buffer.Clear()
 	}
 }
+
+// A released Buffer gives its bytes back without an allocation: New and Release cost the Buffer alone (Rantau)
+func TestNewAndReleaseAllocateTheBufferOnly(t *testing.T) {
+	New().Release()
+	if n := testing.AllocsPerRun(1000, func() {
+		b := New()
+		b.Extend(Size)
+		b.Release()
+	}); n > 1 {
+		t.Errorf("New and Release: %v allocations, want 1 (the Buffer)", n)
+	}
+	if n := testing.AllocsPerRun(1000, func() { NewWithSize(1500).Release() }); n > 1 {
+		t.Errorf("NewWithSize and Release: %v allocations, want 1 (the Buffer)", n)
+	}
+}

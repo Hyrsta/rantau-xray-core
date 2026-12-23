@@ -93,7 +93,12 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 				return nil
 			}
 		}
-		packetConn, err := lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())
+		var packetConn net.PacketConn
+		if runtime.GOOS == "darwin" && srcAddr.String() == "0.0.0.0:0" {
+			packetConn, err = listenOnOwnPort(ctx, &lc)
+		} else {
+			packetConn, err = lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())
+		}
 		var bindErr *BindError
 		if err != nil && runtime.GOOS == "windows" && go_errors.As(err, &bindErr) {
 			// Keep dual-stack UDP when possible. If the interface cannot bind both
@@ -168,7 +173,38 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		}
 	}
 
-	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	watch := connectWatchFrom(ctx)
+	watch.begin()
+	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	watch.end(err)
+	if err == nil {
+		rememberConn(conn) // CloseGoneAddresses
+	}
+	return conn, err
+}
+
+// listenOnOwnPort opens a dual-stack UDP socket for an IPv4 destination on a port that no other socket has. macOS
+// takes its port from those that no IPv6 socket has, so it can be one that another program's IPv4 socket has: that
+// program then gets the answers meant for this socket. An IPv4 socket would be given a port of its own, but not keep
+// it: a dual-stack socket another program opens later can get the same one, and then that program hears nothing. So an
+// IPv4 socket finds the port and holds it until the dual-stack one has it.
+func listenOnOwnPort(ctx context.Context, lc *net.ListenConfig) (net.PacketConn, error) {
+	for range 4 {
+		holder, err := net.ListenUDP("udp4", nil)
+		if err != nil {
+			break
+		}
+		conn, err := lc.ListenPacket(ctx, "udp", holder.LocalAddr().String())
+		holder.Close()
+		if err == nil {
+			return conn, nil
+		}
+		// some IPv6 socket has the port: try another one. Anything else, such as no descriptor for a second socket: as before
+		if !go_errors.Is(err, syscall.EADDRINUSE) {
+			break
+		}
+	}
+	return lc.ListenPacket(ctx, "udp", "0.0.0.0:0")
 }
 
 func (d *DefaultSystemDialer) DestIpAddress() net.IP {

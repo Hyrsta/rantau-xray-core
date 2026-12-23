@@ -1,10 +1,16 @@
 package bytespool
 
-import "sync"
+import (
+	"sync"
+	"unsafe"
+)
 
+// The pools keep the first byte of each array rather than a slice of it: a pointer goes into a sync.Pool as it is,
+// while a slice is copied to the heap first, one allocation at every Free and every Buffer released. Every pool's
+// arrays are at least its size (Rantau, 2026-12-10).
 func createAllocFunc(size int32) func() interface{} {
 	return func() interface{} {
-		return make([]byte, size)
+		return unsafe.SliceData(make([]byte, size))
 	}
 }
 
@@ -34,7 +40,8 @@ func init() {
 }
 
 // GetPool returns a sync.Pool that generates bytes array with at least the given size.
-// It may return nil if no such pool exists.
+// It may return nil if no such pool exists. What it holds is a *byte, the first of an array of the pool's
+// size: Alloc and Free take and give them as slices.
 //
 // xray:api:stable
 func GetPool(size int32) *sync.Pool {
@@ -50,9 +57,10 @@ func GetPool(size int32) *sync.Pool {
 //
 // xray:api:stable
 func Alloc(size int32) []byte {
-	pool := GetPool(size)
-	if pool != nil {
-		return pool.Get().([]byte)
+	for idx, ps := range poolSize {
+		if size <= ps {
+			return unsafe.Slice(pool[idx].Get().(*byte), ps)
+		}
 	}
 	return make([]byte, size)
 }
@@ -62,10 +70,9 @@ func Alloc(size int32) []byte {
 // xray:api:stable
 func Free(b []byte) {
 	size := int32(cap(b))
-	b = b[0:cap(b)]
 	for i := numPools - 1; i >= 0; i-- {
 		if size >= poolSize[i] {
-			pool[i].Put(b)
+			pool[i].Put(unsafe.SliceData(b[:cap(b)]))
 			return
 		}
 	}

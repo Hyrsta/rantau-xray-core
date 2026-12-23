@@ -19,7 +19,6 @@ import (
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
-	"golang.org/x/crypto/x509roots/fallback/bundle"
 )
 
 var globalSessionCache = tls.NewLRUClientSessionCache(128)
@@ -579,22 +578,6 @@ func verifyChain(certs []*x509.Certificate, pinnedPeerCertSha256 [][]byte) (veri
 	}
 	return certNotFound, nil
 }
-
-var bundleCertPool = sync.OnceValue(func() *x509.CertPool {
-	pool := x509.NewCertPool()
-	for r := range bundle.Roots() {
-		cert, err := x509.ParseCertificate(r.Certificate)
-		if err != nil {
-			continue
-		}
-		if r.Constraint != nil {
-			pool.AddCertWithConstraint(cert, r.Constraint)
-		} else {
-			pool.AddCert(cert)
-		}
-	}
-	return pool
-})
 
 var systemCertPool = sync.OnceValue(func() *x509.CertPool {
 	pool, err := x509.SystemCertPool()

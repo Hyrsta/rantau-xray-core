@@ -219,6 +219,8 @@ type tcpConn struct {
 	// lostTicks counts the ticks since the timer sent again the first time since something was acknowledged
 	lostTicks int
 	lingered  bool
+	// counted is set if the other side opened it: it is one of stack.flows
+	counted bool
 }
 
 func newTCPConn(s *stack, f flow) *tcpConn {
@@ -367,10 +369,21 @@ func (c *tcpConn) write(h, payload []byte) {
 	_ = c.stack.tun.WritePacket(h, payload)
 }
 
+// headerRoom is where the headers of a packet are put together before it is written to the tun, and the parts of
+// its payload. Kept in headerRooms: on the stack it would be on the heap, one allocation for each segment and each
+// datagram, since what a Tun does with them is not known (Rantau, 2026-12-10). A Tun keeps nothing of them
+type headerRoom struct {
+	b     [ipv6HeaderSize + tcpHeaderSize + 40]byte
+	parts [tcpParts][]byte
+}
+
+var headerRooms = sync.Pool{New: func() any { return new(headerRoom) }}
+
 // send writes a segment to the tun. c.mu is held
 func (c *tcpConn) send(seq uint32, flags byte, options, payload []byte) {
-	var b [ipv6HeaderSize + tcpHeaderSize + 40]byte
-	c.write(b[:c.header(b[:], seq, flags, options, len(payload))], payload)
+	r := headerRooms.Get().(*headerRoom)
+	c.write(r.b[:c.header(r.b[:], seq, flags, options, len(payload))], payload)
+	headerRooms.Put(r)
 }
 
 // sendSyn sends the answer to the SYN of the other side, or the SYN of a connection that is opened from here
@@ -526,7 +539,7 @@ func (c *tcpConn) input(s segment) bool {
 			c.clocked()
 		}
 		c.stack.opening.Add(-1)
-		go c.stack.handle(c, c.dst)
+		go c.stack.serve(c)
 	} else {
 		c.acknowledge(s)
 	}
@@ -1158,10 +1171,14 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	c.sndQueue = append(c.sndQueue, mb...)
 	c.writing = len(mb)
 	// a segment is one part of a Buffer, or as much as there is to send if the tun splits it by itself
-	var room [tcpParts][]byte
-	parts := room[:0:1]
+	r := headerRooms.Get().(*headerRoom)
+	defer func() {
+		r.parts = [tcpParts][]byte{} // nothing of the buffers is kept
+		headerRooms.Put(r)
+	}()
+	parts := r.parts[:0:1]
 	if c.stack.segmenter != nil {
-		parts = room[:0]
+		parts = r.parts[:0]
 	}
 	for end := c.sndNxt + size; c.sndNxt != end; {
 		// not a part of a segment when all of it can go later, with what is acknowledged by then
@@ -1194,8 +1211,7 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		if c.sndNxt+uint32(n) == end {
 			flags |= tcpPsh
 		}
-		var b [ipv6HeaderSize + tcpHeaderSize + tcpStamps]byte
-		h := b[:c.header(b[:], c.sndNxt, flags, nil, n)]
+		h := r.b[:c.header(r.b[:], c.sndNxt, flags, nil, n)]
 		if c.sndUna == c.sndNxt {
 			// the ticks without an acknowledgment are counted from the first segment that waits for one
 			c.stalled = 0

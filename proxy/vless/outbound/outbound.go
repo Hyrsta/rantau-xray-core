@@ -164,20 +164,26 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	var conn stat.Connection
 
 	if h.testpre > 0 && h.reverse == nil {
-		// A spare is optional: never queue a real request behind background dialing.
+		// A spare is optional: a real request never waits for one instead of dialing (dialRequest below takes
+		// whichever is ready first).
 		conn = h.takePreconnect(ctx, dialer)
 	}
 
 	if conn == nil {
+		var closed error
 		if err := retry.ExponentialBackoff(5, 200).On(func() error {
 			var err error
-			conn, err = h.dialServer(ctx, dialer)
-			if err != nil {
-				return err
+			conn, err = h.dialRequest(ctx, dialer)
+			if err == errPreconnectClosed {
+				closed = err // no more tries
+				return nil
 			}
-			return nil
+			return err
 		}); err != nil {
 			return errors.New("failed to find an available destination").Base(err)
+		}
+		if closed != nil {
+			return closed
 		}
 	}
 	defer conn.Close()
@@ -277,7 +283,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		if newCancel != nil {
 			newCancel()
 		}
-	}, sessionPolicy.Timeouts.ConnectionIdle)
+	}, sessionPolicy.Timeouts.Idle(target.Network))
 	// The connection's idle timer ends with it, as in proxy/dns: left running, it woke the process once more a
 	// second after every connection had closed, only to end what had already ended (Rantau, 2026-12-09).
 	defer timer.SetTimeout(0)
@@ -372,11 +378,13 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 		}
 
+		downWriter := &roomWriter{Writer: clientWriter, conn: conn, left: roomAfter}
+		defer downWriter.done()
 		if requestAddons.Flow == vless.XRV {
-			err = encoding.XtlsRead(serverReader, clientWriter, timer, conn, trafficState, false, ctx)
+			err = encoding.XtlsRead(serverReader, downWriter, timer, conn, trafficState, false, ctx)
 		} else {
 			// from serverReader.ReadMultiBuffer to clientWriter.WriteMultiBuffer
-			err = buf.Copy(serverReader, clientWriter, buf.UpdateActivity(timer))
+			err = buf.Copy(serverReader, downWriter, buf.UpdateActivity(timer))
 		}
 
 		if err != nil {

@@ -46,7 +46,8 @@ func (s *allocStrategy) Alloc() []*Buffer {
 
 type multiReader interface {
 	Init([]*Buffer)
-	Read(fd uintptr) int32
+	// Read returns less than 0 and no error when there is nothing to read yet.
+	Read(fd uintptr) (int32, error)
 	Clear()
 }
 
@@ -77,8 +78,13 @@ func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 
 	r.mr.Init(bs)
 	var nBytes int32
+	var readErr error
 	err := r.rawConn.Read(func(fd uintptr) bool {
-		n := r.mr.Read(fd)
+		n, err := r.mr.Read(fd)
+		if err != nil {
+			readErr = err // the system reports it once: waiting on would never end
+			return true
+		}
 		if n < 0 {
 			return false
 		}
@@ -88,6 +94,9 @@ func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 	})
 	r.mr.Clear()
 
+	if err == nil {
+		err = readErr
+	}
 	if err != nil {
 		ReleaseMulti(MultiBuffer(bs))
 		return nil, err
