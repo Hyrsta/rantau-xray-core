@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/calls"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 )
@@ -67,6 +68,7 @@ func (u *udpConnectionHandler) HandleRefusablePacket(src net.Destination, dst ne
 	conn, found := u.udpConns[flow]
 	if found {
 		conn.used()
+		conn.small.Up(int(data.Len()))
 		if !conn.queue.push(data) {
 			errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full")
 			data.Release()
@@ -173,6 +175,8 @@ type udpConn struct {
 	// passed is twice udpConnectionHandler.opened when the last packet passed, either way, and one more
 	// if that was after the first: the flow was used after the newest one was opened
 	passed atomic.Uint64
+	// small tells the server's outbound that a call or a game is on
+	small calls.Flow
 }
 
 // used notes that a packet passes, cheaper than a look at the clock
@@ -232,6 +236,7 @@ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				dst = *b.UDP
 			}
 		}
+		c.small.Down(int(b.Len()))
 		err := c.handler.writePacket(b.Bytes(), dst, c.src)
 		if err != nil {
 			buf.ReleaseMulti(mb[i:])
@@ -245,6 +250,7 @@ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 // Write returning packets back
 func (c *udpConn) Write(p []byte) (int, error) {
 	// sending packets back mean sending payload with source/destination reversed
+	c.small.Down(len(p))
 	err := c.handler.writePacket(p, c.dst, c.src)
 	if err != nil {
 		return 0, err

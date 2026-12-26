@@ -495,3 +495,23 @@ func TestPreconnectCloseJustAfterAReleasedRequestWasServed(t *testing.T) {
 		}
 	})
 }
+
+// SetPreconnectAhead: fewer connections for a page's names, and none at all with 0; no figure gives more than built in.
+func TestPreconnectAheadIsTheEmbeddersChoice(t *testing.T) {
+	defer SetPreconnectAhead(preconnectBurstMax)
+	for most, want := range map[int]int{8: 8, 4: 4, 0: 0, -1: 0, 100: 8} {
+		synctest.Test(t, func(t *testing.T) {
+			SetPreconnectAhead(preconnectBurstMax)
+			p := newExpectPool(t)
+			p.learn(t)
+			SetPreconnectAhead(most)
+			for range 20 {
+				p.Expect()
+			}
+			synctest.Wait()
+			if got := p.dialed(); got != want {
+				t.Errorf("%d: %d dials", most, got)
+			}
+		})
+	}
+}

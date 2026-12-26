@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
@@ -267,6 +268,10 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 	}
 
 	source := net.DestinationFromAddr(conn.RemoteAddr())
+	if destination.Network == net.Network_UDP {
+		// the server keeps the socket of a flow for the connection that follows a broken one
+		ctx = xudp.ContextWithFlow(ctx, source, destination)
+	}
 
 	inbound := session.Inbound{
 		Name:          "tun",

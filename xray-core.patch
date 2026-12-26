@@ -911,15 +911,23 @@
  	"time"
  
  	utls "github.com/refraction-networking/utls"
-@@ -34,8 +36,73 @@
+@@ -23,6 +25,7 @@
+ 	dns_feature "github.com/xtls/xray-core/features/dns"
+ 	"github.com/xtls/xray-core/features/routing"
+ 	"github.com/xtls/xray-core/transport/internet"
++	internettls "github.com/xtls/xray-core/transport/internet/tls"
+ 	"golang.org/x/net/http2"
+ )
+ 
+@@ -34,8 +37,73 @@
  	httpClient      *http.Client
  	dohURL          string
  	clientIP        net.IP
 +
 +	connsMu sync.Mutex
 +	conns   map[*dohConn]struct{} // open connections to the server, for networkChanged
- }
- 
++}
++
 +// dohConn is a connection to the server, known to its name server until it closes.
 +type dohConn struct {
 +	net.Conn
@@ -957,8 +965,8 @@
 +	for _, c := range slept {
 +		_ = c.Close()
 +	}
-+}
-+
+ }
+ 
 +func (c *dohConn) Close() error {
 +	c.s.connsMu.Lock()
 +	delete(c.s.conns, c)
@@ -985,7 +993,13 @@
  // NewDoHNameServer creates DOH/DOHL client object for remote/local resolving.
  func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, disableCache bool, serveStale bool, serveExpiredTTL uint32, clientIP net.IP) *DoHNameServer {
  	url.Scheme = "https"
-@@ -104,13 +171,27 @@
+@@ -99,18 +167,32 @@
+ 					}
+ 				}
+ 				if !h2c {
+-					conn = utls.UClient(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
++					conn = internettls.UChrome(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
+ 					if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
  						return nil, err
  					}
  				}
@@ -1014,7 +1028,7 @@
  // Name implements Server.
  func (s *DoHNameServer) Name() string {
  	return s.cacheController.name
-@@ -164,6 +245,8 @@
+@@ -164,6 +246,8 @@
  		return
  	}
  
@@ -2369,6 +2383,209 @@
 +	Free(nil) // nothing to keep
 +	Free(make([]byte, 0, 100))
 +}
+--- /dev/null
++++ b/common/calls/calls.go
+@@ -0,0 +1,81 @@
++// Package calls knows whether a call or a game goes through the tunnel: small packets both ways on one UDP flow, many a
++// second. The TUN counts them (proxy/tun), so those that go direct are seen too. Nothing about where they go or what they
++// carry is kept.
++package calls
++
++import (
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++const (
++	small  = 400 // bytes: voice is 60 to 250, a game's packets are little more; a video's pictures and a QUIC download's are full
++	many   = 12  // packets within a second, both ways together. Voice has 16 to 50 a second each way, a silent side about 3
++	each   = 2   // of them at least this many each way
++	within = time.Second
++	after  = 10 * time.Second // a call goes on this long after the last time that it was seen: both sides may be silent
++)
++
++var (
++	seen  atomic.Int64 // when a call was seen last, in nanoseconds since start; 0: never
++	start = time.Now()
++	clock = time.Now // replaced by tests
++	begun []func()
++)
++
++// OnBegin has f called whenever a call begins. For init functions only.
++func OnBegin(f func()) { begun = append(begun, f) }
++
++// On tells whether a call or a game is on, or was a moment ago.
++func On() bool {
++	at := seen.Load()
++	return at != 0 && clock().Sub(start)-time.Duration(at) < after
++}
++
++// Forget makes On false until a call is seen again. For tests.
++func Forget() { seen.Store(0) }
++
++func note(now time.Time) {
++	at := int64(now.Sub(start))
++	if was := seen.Swap(at); was == 0 || time.Duration(at-was) >= after {
++		for _, f := range begun {
++			go f() // a packet is waiting
++		}
++	}
++}
++
++// Flow counts the small packets of one UDP flow. The zero value is ready.
++type Flow struct {
++	mu       sync.Mutex
++	up, down int
++	first    time.Time
++	last     time.Time // when it was a call
++}
++
++// Up counts a packet from the device, Down one to it.
++func (f *Flow) Up(size int)   { f.count(size, 1, 0) }
++func (f *Flow) Down(size int) { f.count(size, 0, 1) }
++
++func (f *Flow) count(size, up, down int) {
++	if size > small {
++		return
++	}
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.up, f.down = f.up+up, f.down+down
++	switch f.up + f.down {
++	case 1:
++		f.first = clock()
++	case many:
++		now, need := clock(), each
++		if now.Sub(f.last) < after {
++			need = 1 // it is a call: one side may only listen
++		}
++		if now.Sub(f.first) < within && min(f.up, f.down) >= need {
++			f.last = now
++			note(now)
++		}
++		f.up, f.down = 0, 0
++	}
++}
+--- /dev/null
++++ b/common/calls/calls_test.go
+@@ -0,0 +1,116 @@
++package calls
++
++import (
++	"testing"
++	"time"
++)
++
++// A call is known after many small packets both ways within a second, and is over after seconds without them.
++func TestWhatIsACall(t *testing.T) {
++	type packet struct {
++		every time.Duration
++		size  int
++	}
++	for _, c := range []struct {
++		name     string
++		up, down packet
++		want     time.Duration // known no later than this after the first packet; 0: never
++	}{
++		{"voice, 20 ms", packet{20 * time.Millisecond, 172}, packet{20 * time.Millisecond, 172}, 150 * time.Millisecond},
++		{"voice, 60 ms", packet{60 * time.Millisecond, 120}, packet{60 * time.Millisecond, 120}, 500 * time.Millisecond},
++		{"one side is silent", packet{60 * time.Millisecond, 120}, packet{300 * time.Millisecond, 60}, 2 * time.Second},
++		{"a game", packet{50 * time.Millisecond, 90}, packet{100 * time.Millisecond, 380}, time.Second},
++		{"a QUIC download", packet{2 * time.Millisecond, 45}, packet{time.Millisecond, 1250}, 0},
++		{"nobody answers", packet{20 * time.Millisecond, 172}, packet{0, 0}, 0},
++		{"hardly anybody answers", packet{60 * time.Millisecond, 120}, packet{700 * time.Millisecond, 60}, 0},
++		{"a chat", packet{time.Second, 100}, packet{time.Second, 100}, 0},
++		{"a relay's check of the line", packet{200 * time.Millisecond, 60}, packet{200 * time.Millisecond, 60}, 0},
++	} {
++		now := start.Add(time.Hour)
++		clock = func() time.Time { return now }
++		seen.Store(0)
++		var flow Flow
++		first, known := now, time.Duration(0)
++		for ms := 0; ms < 10_000 && known == 0; ms++ {
++			now = first.Add(time.Duration(ms) * time.Millisecond)
++			if c.up.every > 0 && ms%int(c.up.every.Milliseconds()) == 0 {
++				flow.Up(c.up.size)
++			}
++			if c.down.every > 0 && ms%int(c.down.every.Milliseconds()) == 0 {
++				flow.Down(c.down.size)
++			}
++			if On() {
++				known = now.Sub(first)
++			}
++		}
++		if known > c.want || known == 0 && c.want > 0 {
++			t.Errorf("%s: known after %v, want %v", c.name, known, c.want)
++		}
++		if known > 0 {
++			if now = now.Add(after - time.Millisecond); !On() {
++				t.Errorf("%s: over before %v", c.name, after)
++			}
++			if now = now.Add(time.Millisecond); On() {
++				t.Errorf("%s: still on after %v", c.name, after)
++			}
++		}
++	}
++	clock = time.Now
++	seen.Store(0)
++}
++
++// One speaks for half a minute, the other only listens: voice every 20 ms one way, a sign of life every 400 ms the other.
++func TestACallGoesOnWhileOneSideListens(t *testing.T) {
++	now := start.Add(time.Hour)
++	clock = func() time.Time { return now }
++	defer func() { clock = time.Now; seen.Store(0) }()
++	seen.Store(0)
++	var flow Flow
++	for ms := 0; ms < 60_000; ms++ {
++		now = now.Add(time.Millisecond)
++		up, down := 20, 400
++		if ms >= 30_000 {
++			up, down = down, up
++		}
++		if ms < 1000 {
++			down = 20
++		}
++		if ms%up == 0 {
++			flow.Up(120)
++		}
++		if ms%down == 0 {
++			flow.Down(120)
++		}
++		if ms >= 1000 && !On() {
++			t.Fatalf("over after %d ms, in the middle of the call", ms)
++		}
++	}
++}
++
++// Whoever wants to know is told when a call begins, not at every packet of it, and again for the next one.
++func TestACallBeginsOnce(t *testing.T) {
++	now := start.Add(time.Hour)
++	clock = func() time.Time { return now }
++	was, told := begun, make(chan struct{}, 100)
++	defer func() { begun, clock = was, time.Now; seen.Store(0) }()
++	begun = nil
++	OnBegin(func() { told <- struct{}{} })
++	seen.Store(0)
++	var flow Flow
++	call := func() {
++		for range 200 {
++			now = now.Add(10 * time.Millisecond)
++			flow.Up(small)
++			flow.Down(small)
++		}
++	}
++	for i := range 2 {
++		call()
++		<-told
++		time.Sleep(20 * time.Millisecond)
++		if n := len(told); n != 0 {
++			t.Fatalf("call %d: told %d times more", i+1, n)
++		}
++		now = now.Add(after)
++	}
++}
 --- a/common/common.go
 +++ b/common/common.go
 @@ -4,7 +4,6 @@
@@ -3084,6 +3301,46 @@
  	return sub
  }
  
+--- a/common/xudp/xudp.go
++++ b/common/xudp/xudp.go
+@@ -62,7 +62,36 @@
+ 	platform.RegisterEnvReload(reloadEnvSettings)
+ }
+ 
+-func GetGlobalID(ctx context.Context) (globalID [8]byte) {
++type flowKey struct{}
++
++// unnamed: flows get no ID of their own (SetFlowNames).
++var unnamed atomic.Bool
++
++// SetFlowNames turns ContextWithFlow off and on (on unless told), for the flows that begin from now on: the embedder's
++// way back without a new build.
++func SetFlowNames(on bool) { unnamed.Store(!on) }
++
++// ContextWithFlow gives a UDP flow an ID of its own for GetGlobalID, instead of the one of its source: for an inbound
++// that opens a connection for every destination of a source (proxy/tun), where all of them would otherwise ask the
++// server for the same socket and take it from each other.
++func ContextWithFlow(ctx context.Context, source, destination net.Destination) context.Context {
++	if unnamed.Load() {
++		return ctx
++	}
++	return context.WithValue(ctx, flowKey{}, source.String()+" "+destination.String())
++}
++
++// GetGlobalID is the name under which the server keeps a UDP flow's socket. The server has one table for everybody, so a
++// flow's name also holds the account the connection is for (owner): an app in which another account signs in must not be
++// given the first one's socket. Two devices differ by the base key, which every process draws for itself.
++func GetGlobalID(ctx context.Context, owner ...byte) (globalID [8]byte) {
++	if flow, ok := ctx.Value(flowKey{}).(string); ok {
++		h := blake3.New(8, ensureBaseKey())
++		h.Write(owner)
++		h.Write([]byte(flow))
++		copy(globalID[:], h.Sum(nil))
++		return
++	}
+ 	if cone := ctx.Value("cone"); cone == nil || !cone.(bool) { // cone is nil only in some unit tests
+ 		return
+ 	}
 --- /dev/null
 +++ b/core/built_apps.go
 @@ -0,0 +1,58 @@
@@ -4293,7 +4550,15 @@
  	"syscall"
  
  	"github.com/xtls/xray-core/common"
-@@ -35,6 +36,16 @@
+@@ -14,6 +15,7 @@
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/protocol"
+ 	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/common/xudp"
+ 	"github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/features/policy"
+ 	"github.com/xtls/xray-core/features/routing"
+@@ -35,6 +37,16 @@
  	sniffingRequest session.SniffingRequest
  	uplinkCounter   stats.Counter
  	downlinkCounter stats.Counter
@@ -4310,7 +4575,7 @@
  }
  
  type tunUDPStatsWriter struct {
-@@ -99,6 +110,10 @@
+@@ -99,6 +111,10 @@
  	t.ctx = core.ToBackgroundDetachedContext(ctx)
  	t.policyManager = pm
  	t.dispatcher = dispatcher
@@ -4321,7 +4586,7 @@
  
  	if len(t.tag) > 0 && pm.ForSystem().Stats.InboundUplink {
  		statsManager := core.MustFromContext(ctx).GetFeature(stats.ManagerType()).(stats.Manager)
-@@ -169,6 +184,9 @@
+@@ -169,6 +185,9 @@
  		Tun:         tunInterface,
  		MTU:         t.config.MTU,
  		IdleTimeout: t.policyManager.ForLevel(t.config.UserLevel).Timeouts.ConnectionIdle,
@@ -4331,7 +4596,7 @@
  	}
  	tunStack, err := NewStack(t.ctx, tunStackOptions, t)
  	if err != nil {
-@@ -176,7 +194,10 @@
+@@ -176,7 +195,10 @@
  		return err
  	}
  
@@ -4343,7 +4608,7 @@
  	if err != nil {
  		_ = tunStack.Close()
  		_ = tunInterface.Close()
-@@ -202,11 +223,34 @@
+@@ -202,13 +224,36 @@
  		}
  	}
  
@@ -4360,8 +4625,8 @@
  
  	errors.LogInfo(t.ctx, tunName, " up")
  	return nil
-+}
-+
+ }
+ 
 +// Activate starts packet reads for an instance created with WithDeferredStartup.
 +// Call only after the core instance and its outbounds have started.
 +func (t *Handler) Activate() error {
@@ -4375,10 +4640,12 @@
 +	}
 +	t.activated = true
 +	return t.stack.Start()
- }
- 
++}
++
  // HandleConnection pass the connection coming from the ip stack to the routing dispatcher
-@@ -218,6 +262,9 @@
+ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+ 	// when handling is done with any outcome, always signal back to the incoming connection
+@@ -218,8 +263,15 @@
  	ctx, cancel := context.WithCancel(t.ctx)
  	defer cancel()
  	ctx = c.ContextWithID(ctx, session.NewID())
@@ -4387,8 +4654,14 @@
 +	}
  
  	source := net.DestinationFromAddr(conn.RemoteAddr())
++	if destination.Network == net.Network_UDP {
++		// the server keeps the socket of a flow for the connection that follows a broken one
++		ctx = xudp.ContextWithFlow(ctx, source, destination)
++	}
  
-@@ -263,9 +310,18 @@
+ 	inbound := session.Inbound{
+ 		Name:          "tun",
+@@ -263,9 +315,18 @@
  	}
  }
  
@@ -5616,6 +5889,58 @@
 +	}
 +}
 --- /dev/null
++++ b/proxy/tun/udp_calls_test.go
+@@ -0,0 +1,49 @@
++package tun
++
++import (
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/calls"
++	"github.com/xtls/xray-core/common/net"
++)
++
++// A call is known from the packets of its flow, whichever way the answers are written (the server's outbound and the
++// direct one differ), and not from what only goes up.
++func TestACallIsKnownFromItsPackets(t *testing.T) {
++	src := net.UDPDestination(net.ParseAddress("172.19.0.2"), 41010)
++	h, dispatched := udpTestHandler(t, func([]byte, net.Destination, net.Destination) error { return nil })
++	began := make(chan struct{}, 10)
++	calls.OnBegin(func() { began <- struct{}{} })
++	calls.Forget() // other tests' packets
++	flow := func(port net.Port, up int, answer func(*udpConn)) {
++		dst := net.UDPDestination(net.ParseAddress("198.51.100.1"), port)
++		h.HandlePacket(src, dst, udpPayload("opens the flow"))
++		conn := nextUDPDispatch(t, dispatched, dst)
++		for range 20 {
++			for range up {
++				h.HandlePacket(src, dst, udpPayload("voice"))
++			}
++			answer(conn)
++		}
++	}
++	flow(1, 3, func(*udpConn) {})
++	flow(2, 0, func(c *udpConn) { _, _ = c.Write([]byte("voice")) })
++	flow(3, 0, func(c *udpConn) { _ = c.WriteMultiBuffer(buf.MultiBuffer{udpPayload("voice")}) })
++	if calls.On() {
++		t.Fatal("what goes one way only is taken for a call")
++	}
++	flow(4, 1, func(c *udpConn) { _, _ = c.Write([]byte("voice")) })
++	select {
++	case <-began:
++	case <-time.After(20 * time.Second):
++		t.Fatal("a call was not seen")
++	}
++	calls.Forget()
++	flow(5, 1, func(c *udpConn) { _ = c.WriteMultiBuffer(buf.MultiBuffer{udpPayload("voice")}) })
++	if !calls.On() {
++		t.Fatal("a call was not seen in what the server's outbound answers")
++	}
++	calls.Forget()
++}
+--- /dev/null
 +++ b/proxy/tun/udp_destinations_test.go
 @@ -0,0 +1,293 @@
 +package tun
@@ -5913,7 +6238,7 @@
 +}
 --- a/proxy/tun/udp_fullcone.go
 +++ b/proxy/tun/udp_fullcone.go
-@@ -1,9 +1,11 @@
+@@ -1,29 +1,49 @@
  package tun
  
  import (
@@ -5925,7 +6250,8 @@
  	"time"
  
  	"github.com/xtls/xray-core/common/buf"
-@@ -11,19 +13,36 @@
++	"github.com/xtls/xray-core/common/calls"
+ 	"github.com/xtls/xray-core/common/errors"
  	"github.com/xtls/xray-core/common/net"
  )
  
@@ -5964,7 +6290,7 @@
  		handleConnection: handleConnection,
  		writePacket:      writePacket,
  	}
-@@ -31,14 +50,23 @@
+@@ -31,14 +51,24 @@ func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Desti
  	return handler
  }
  
@@ -5988,10 +6314,11 @@
 +	conn, found := u.udpConns[flow]
  	if found {
 +		conn.used()
++		conn.small.Up(int(data.Len()))
  		if !conn.queue.push(data) {
  			errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full")
  			data.Release()
-@@ -51,12 +79,39 @@
+@@ -51,12 +81,39 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
  	u.Lock()
  	defer u.Unlock()
  
@@ -6015,6 +6342,8 @@
  	if !found {
  		conn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), src: src, dst: dst}
 -		u.udpConns[src] = conn
+-
+-		go u.handleConnection(conn, dst)
 +		if quote != nil {
 +			// only the headers, never what the datagram carries
 +			conn.quote = bytes.Clone(quote)
@@ -6024,8 +6353,7 @@
 +		}
 +		u.udpConns[flow] = conn
 +		conn.passed.Store(2 * u.opened.Add(1))
- 
--		go u.handleConnection(conn, dst)
++
 +		u.running.Add(1)
 +		go func() {
 +			defer u.running.Add(-1)
@@ -6034,7 +6362,7 @@
  	}
  
  	// queue the packet for the reader of the connection, or discard it
-@@ -66,11 +121,40 @@
+@@ -66,11 +123,40 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
  	}
  }
  
@@ -6078,7 +6406,7 @@
  		conn.queue.close()
  	}
  	u.Unlock()
-@@ -83,8 +167,38 @@
+@@ -83,6 +169,38 @@ type udpConn struct {
  	queue *packetQueue
  	src   net.Destination
  	dst   net.Destination
@@ -6088,8 +6416,10 @@
 +	// passed is twice udpConnectionHandler.opened when the last packet passed, either way, and one more
 +	// if that was after the first: the flow was used after the newest one was opened
 +	passed atomic.Uint64
- }
- 
++	// small tells the server's outbound that a call or a game is on
++	small calls.Flow
++}
++
 +// used notes that a packet passes, cheaper than a look at the clock
 +func (c *udpConn) used() { c.passed.Store(2*c.handler.opened.Load() + 1) }
 +
@@ -6112,12 +6442,10 @@
 +			rejectedUDP443.Add(1)
 +		}
 +	})
-+}
-+
+ }
+ 
  func (c *udpConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
- 	b, ok := c.queue.pop()
- 	if !ok {
-@@ -108,6 +222,7 @@
+@@ -108,6 +226,7 @@ func (c *udpConn) Read(p []byte) (int, error) {
  }
  
  func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -6125,6 +6453,192 @@
  	for i, b := range mb {
  		dst := c.dst
  		if b.UDP != nil {
+@@ -117,6 +236,7 @@ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 				dst = *b.UDP
+ 			}
+ 		}
++		c.small.Down(int(b.Len()))
+ 		err := c.handler.writePacket(b.Bytes(), dst, c.src)
+ 		if err != nil {
+ 			buf.ReleaseMulti(mb[i:])
+@@ -130,6 +250,7 @@ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ // Write returning packets back
+ func (c *udpConn) Write(p []byte) (int, error) {
+ 	// sending packets back mean sending payload with source/destination reversed
++	c.small.Down(len(p))
+ 	err := c.handler.writePacket(p, c.dst, c.src)
+ 	if err != nil {
+ 		return 0, err
+--- /dev/null
++++ b/proxy/vless/outbound/answer_observer.go
+@@ -0,0 +1,46 @@
++package outbound
++
++import (
++	"context"
++	"sync/atomic"
++
++	"github.com/xtls/xray-core/common/net"
++)
++
++// The Rantau engine watches whether anything answers behind this outbound's server, so a server that takes every
++// connection and has no internet of its own is checked at once instead of at the next periodic check.
++var answerObserver atomic.Pointer[func(context.Context, bool)]
++
++// SetAnswerObserver sets one process-wide function told what became of each connection to a site: true when the first of
++// its answer came, false when the server ended the connection before that although the program still waited (it sends its
++// response header together with the first of the answer). Nothing is said when the program closed first, for a flow of UDP
++// that nothing answered, which is common, or for a dial that failed (SetDialObserver). nil removes the function. It must return quickly.
++func SetAnswerObserver(observe func(ctx context.Context, answered bool)) {
++	if observe == nil {
++		answerObserver.Store(nil)
++		return
++	}
++	answerObserver.Store(&observe)
++}
++
++// answerWatch is one request's.
++type answerWatch struct {
++	ctx  context.Context
++	udp  bool
++	left atomic.Bool // the program has sent its last, or is gone
++}
++
++func (w *answerWatch) programLeft() { w.left.Store(true) }
++
++// header takes the outcome of reading the server's response header.
++func (w *answerWatch) header(err error) {
++	observe := answerObserver.Load()
++	if observe == nil || err != nil && (w.udp || w.left.Load() || w.ctx.Err() != nil) {
++		return
++	}
++	(*observe)(w.ctx, err == nil)
++}
++
++func watchAnswer(ctx context.Context, target net.Destination) *answerWatch {
++	return &answerWatch{ctx: ctx, udp: target.Network == net.Network_UDP}
++}
+--- /dev/null
++++ b/proxy/vless/outbound/answer_observer_test.go
+@@ -0,0 +1,118 @@
++package outbound
++
++import (
++	"context"
++	gonet "net"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/common/uuid"
++	"github.com/xtls/xray-core/proxy/vless"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// endingServer takes the connection and the request and ends it without an answer after a moment, as a VLESS server does whose
++// own connection to the site failed.
++type endingServer struct {
++	pipeServer
++	after time.Duration
++}
++
++func (s endingServer) Dial(context.Context, xnet.Destination) (stat.Connection, error) {
++	near, far := gonet.Pipe()
++	go func() {
++		defer far.Close()
++		go func() {
++			chunk := make([]byte, 512)
++			for {
++				if _, err := far.Read(chunk); err != nil {
++					return
++				}
++			}
++		}()
++		time.Sleep(s.after)
++	}()
++	return near, nil
++}
++
++// waitingReader gives mb and then nothing until the program leaves.
++type waitingReader struct {
++	mb   buf.MultiBuffer
++	left chan struct{}
++}
++
++func (r *waitingReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	if mb := r.mb; mb != nil {
++		r.mb = nil
++		return mb, nil
++	}
++	<-r.left
++	return nil, context.Canceled
++}
++
++func TestTheAnswerObserverHearsWhetherASiteAnswered(t *testing.T) {
++	var mu sync.Mutex
++	var heard []bool
++	SetAnswerObserver(func(_ context.Context, answered bool) { mu.Lock(); heard = append(heard, answered); mu.Unlock() })
++	defer SetAnswerObserver(nil)
++	h := &Handler{policyManager: quickPolicy{}, server: &protocol.ServerSpec{
++		Destination: xnet.TCPDestination(xnet.ParseAddress("198.51.100.1"), 443),
++		User:        &protocol.MemoryUser{Account: &vless.MemoryAccount{ID: protocol.NewID(uuid.New())}},
++	}}
++	defer h.Close()
++	for _, c := range []struct {
++		name   string
++		udp    bool
++		server interface {
++			Dial(context.Context, xnet.Destination) (stat.Connection, error)
++			DestIpAddress() xnet.IP
++			SetOutboundGateway(context.Context, *session.Outbound)
++		}
++		leaves time.Duration // when the program closes; 0: it waits
++		want   []bool
++	}{
++		{"an answer", false, pipeServer{}, 0, []bool{true}},
++		{"the server ends it", false, endingServer{after: 50 * time.Millisecond}, 0, []bool{false}},
++		{"the program closes first", false, endingServer{after: 400 * time.Millisecond}, 50 * time.Millisecond, nil},
++		{"UDP that nothing answers", true, endingServer{after: 50 * time.Millisecond}, 0, nil},
++	} {
++		t.Run(c.name, func(t *testing.T) {
++			mu.Lock()
++			heard = nil
++			mu.Unlock()
++			target := xnet.TCPDestination(xnet.ParseAddress("198.51.100.10"), 80)
++			if c.udp {
++				target = xnet.UDPDestination(xnet.ParseAddress("198.51.100.10"), 53)
++			}
++			ctx, cancel := context.WithCancel(session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}}))
++			defer cancel()
++			reader := &waitingReader{mb: buf.MultiBuffer{buf.FromBytes([]byte("ping"))}, left: make(chan struct{})}
++			if c.leaves > 0 {
++				time.AfterFunc(c.leaves, func() { close(reader.left) })
++			} else {
++				defer close(reader.left)
++			}
++			ended := make(chan struct{})
++			go func() {
++				defer close(ended)
++				_ = h.Process(ctx, &transport.Link{Reader: reader, Writer: &collect{}}, c.server)
++			}()
++			select {
++			case <-ended:
++			case <-time.After(time.Second):
++			}
++			time.Sleep(50 * time.Millisecond)
++			mu.Lock()
++			defer mu.Unlock()
++			if len(heard) != len(c.want) || len(heard) == 1 && heard[0] != c.want[0] {
++				t.Fatalf("heard %v, want %v", heard, c.want)
++			}
++		})
++	}
++}
 --- /dev/null
 +++ b/proxy/vless/outbound/dial_observer.go
 @@ -0,0 +1,35 @@
@@ -6640,11 +7154,39 @@
  
  	clientReader := link.Reader // .(*pipe.Reader)
  	clientWriter := link.Writer // .(*pipe.Writer)
-@@ -387,11 +378,13 @@
+@@ -306,8 +297,10 @@
+ 		request.Port = net.Port(666)
+ 	}
+ 
++	answer := watchAnswer(ctx, target) // whether the site answers (Rantau, answer_observer.go)
+ 	postRequest := func() error {
+ 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
++		defer answer.programLeft()
+ 
+ 		bufferWriter := buf.NewBufferedWriter(buf.NewWriter(conn))
+ 		if err := encoding.EncodeRequestHeader(bufferWriter, request, requestAddons); err != nil {
+@@ -317,7 +310,7 @@
+ 		// default: serverWriter := bufferWriter
+ 		serverWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, true, ctx, conn, ob)
+ 		if request.Command == protocol.RequestCommandMux && request.Port == 666 {
+-			serverWriter = xudp.NewPacketWriter(serverWriter, target, xudp.GetGlobalID(ctx))
++			serverWriter = xudp.NewPacketWriter(serverWriter, target, xudp.GetGlobalID(ctx, account.ID.Bytes()...))
+ 		}
+ 		timeoutReader, ok := clientReader.(buf.TimeoutReader)
+ 		if ok {
+@@ -370,6 +363,7 @@
+ 		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
+ 
+ 		responseAddons, err := encoding.DecodeResponseHeader(conn, request)
++		answer.header(err)
+ 		if err != nil {
+ 			return errors.New("failed to decode response header").Base(err)
+ 		}
+@@ -387,11 +381,13 @@
  			}
  		}
  
-+		downWriter := &roomWriter{Writer: clientWriter, conn: conn, left: roomAfter}
++		downWriter := newRoomWriter(clientWriter, conn)
 +		defer downWriter.done()
  		if requestAddons.Flow == vless.XRV {
 -			err = encoding.XtlsRead(serverReader, clientWriter, timer, conn, trafficState, false, ctx)
@@ -6656,7 +7198,7 @@
  		}
  
  		if err != nil {
-@@ -475,3 +468,8 @@
+@@ -475,3 +471,8 @@
  func (r *Reverse) Close() error {
  	return r.monitorTask.Close()
  }
@@ -6667,7 +7209,7 @@
 +}
 --- /dev/null
 +++ b/proxy/vless/outbound/preconnect.go
-@@ -0,0 +1,873 @@
+@@ -0,0 +1,882 @@
 +package outbound
 +
 +import (
@@ -6713,7 +7255,7 @@
 +	preconnectRescueForget = 10 * time.Second
 +	// How long after its lookup an announced request may still come (Expect).
 +	preconnectExpectFor = 3 * time.Second
-+	// The most spares, ready or being dialed, for announced requests.
++	// The most spares, ready or being dialed, for announced requests (SetPreconnectAhead takes some away).
 +	preconnectBurstMax = 8
 +)
 +
@@ -7011,7 +7553,7 @@
 +		return
 +	}
 +	p.expected = append(p.expected, now)
-+	p.dialLocked(now, min(len(p.expected), preconnectBurstMax))
++	p.dialLocked(now, min(len(p.expected), preconnectBurstMax-int(aheadLess.Load())))
 +}
 +
 +// forgetLocked drops the announced requests that did not come. mu is held.
@@ -7238,6 +7780,15 @@
 +// with it announced requests (Expect): off,
 +// a request without a spare waits for its own dial and nothing else, as before 2026-12-22. The embedder's way back without a new build (the Rantau engine's RACE=off).
 +func SetPreconnectRace(on bool) { raceOff.Store(!on) }
++
++// aheadLess is how many fewer than preconnectBurstMax may be dialed for announced requests (SetPreconnectAhead).
++var aheadLess atomic.Int32
++
++// SetPreconnectAhead sets the most spares for the requests announced from now on, up to preconnectBurstMax. With 0
++// announcing does nothing: a request finds a spare or dials.
++func SetPreconnectAhead(most int) {
++	aheadLess.Store(int32(preconnectBurstMax - min(max(most, 0), preconnectBurstMax)))
++}
 +
 +var errPreconnectClosed = errors.New("the outbound is closed")
 +
@@ -7496,9 +8047,9 @@
 +
 +// ExpectRequest announces a request to the server that comes about a round trip from now (preconnectPool.Expect), for an
 +// embedder that sees the lookup before it. It returns at once; dialer is the outbound's own handler. Nothing happens
-+// while the race is off (SetPreconnectRace), whose waiting the announced request needs.
++// while the race is off (SetPreconnectRace), whose waiting the announced request needs, or with SetPreconnectAhead(0).
 +func (h *Handler) ExpectRequest(dialer internet.Dialer) {
-+	if h.testpre == 0 || h.reverse != nil || raceOff.Load() {
++	if h.testpre == 0 || h.reverse != nil || raceOff.Load() || aheadLess.Load() == preconnectBurstMax {
 +		return
 +	}
 +	if pool := h.reserve(context.Background(), dialer); pool != nil {
@@ -7773,7 +8324,7 @@
 +}
 --- /dev/null
 +++ b/proxy/vless/outbound/preconnect_expect_test.go
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,517 @@
 +package outbound
 +
 +import (
@@ -8270,6 +8821,26 @@
 +			t.Fatalf("%d dials after Close", n)
 +		}
 +	})
++}
++
++// SetPreconnectAhead: fewer connections for a page's names, and none at all with 0; no figure gives more than built in.
++func TestPreconnectAheadIsTheEmbeddersChoice(t *testing.T) {
++	defer SetPreconnectAhead(preconnectBurstMax)
++	for most, want := range map[int]int{8: 8, 4: 4, 0: 0, -1: 0, 100: 8} {
++		synctest.Test(t, func(t *testing.T) {
++			SetPreconnectAhead(preconnectBurstMax)
++			p := newExpectPool(t)
++			p.learn(t)
++			SetPreconnectAhead(most)
++			for range 20 {
++				p.Expect()
++			}
++			synctest.Wait()
++			if got := p.dialed(); got != want {
++				t.Errorf("%d: %d dials", most, got)
++			}
++		})
++	}
 +}
 --- /dev/null
 +++ b/proxy/vless/outbound/preconnect_policy.go
@@ -9494,67 +10065,211 @@
 +}
 --- /dev/null
 +++ b/proxy/vless/outbound/receive_room.go
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,209 @@
 +package outbound
 +
 +import (
++	"math"
 +	"net"
++	"sync"
 +	"sync/atomic"
++	"time"
 +
 +	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/calls"
 +	"github.com/xtls/xray-core/proxy"
 +)
 +
 +// Android sets how much one connection may hold on the way to the phone by the kind of network: 16 MB on mobile data
-+// but 2 MB on Wi-Fi, of which half to two thirds is real data. On a long line that loses packets (China to Tokyo or
-+// Jakarta, 150-250 ms, 1 %) what came after a lost packet fills that room until the lost one is sent again, and the
-+// server has to stop. A connection that has brought roomAfter bytes gets roomWanted instead, or what the phone allows;
-+// a page or a chat never gets that far, so nothing changes for them. At most roomConns have it at a time, so a weak
-+// phone never holds more than 16 MB this way. The window an app offers says no more than a phone on mobile data says
-+// anyway, and the first packets stay as they were. 8 MB would be faster still on the longest lines (200 ms and 1 %: 40
-+// against 33 Mbps), but what lies in the phone unread when a download is given up is the customer's data: 2 MB more than
-+// before with 4 MB of room, 6 MB more with 8.
++// but 2 MB on Wi-Fi, of which half to two thirds is real data. On a long line (China to Tokyo or Jakarta, 150-250 ms)
++// that is too little for a fast one, and on one that loses packets what came after a lost packet fills that room until
++// the lost one is sent again, and the server has to stop. A connection that has brought roomAfter bytes gets roomWanted
++// instead, or what the phone allows. A page or a chat never gets that far, so nothing changes for them. At most
++// roomConns have it at a time, so a weak phone never holds more than 16 MB this way. The window an app offers says no
++// more than a phone on mobile data says anyway, and the first packets stay as they were. 8 MB would be faster still on
++// the longest lines (200 ms and 1 %: 40 against 33 Mbps), but what lies in the phone unread when a download is given up
++// is the customer's data: 2 MB more than before with 4 MB of room, 6 MB more with 8.
++//
++// More data on the way than the line carries only waits in the line's queue. The downloads do not mind, a call beside
++// them does (2026-12-25, 200 ms, 50 Mbps, three downloads: over 0.4 s late 17 to 29 % of the time with the room, 8 to 19
++// without). So while a call or a game is on, a download gets the room only if roomLossy looks in a row have found that
++// the line loses packets and that no other download runs, where the queue stays short; and one that has it gives it
++// back where the queue stands. README.md has the figures.
 +const (
 +	roomAfter  = 4 << 20
 +	roomWanted = 4 << 20
 +	roomConns  = 4
++	roomAgain  = 1 << 20 // how much a connection brings from one look to the next
++	roomLossy  = 3       // looks in a row that must find new losses: a download also loses some while it speeds up
++	roomLate   = 50      // new ones that count: a loss puts hundreds of the next packets out of order, fewer are its tail
++	roomBeside = 5 * time.Second
++	roomQueue  = 25 * time.Millisecond // the queue stands: the round trip is this much over the shortest
 +)
++
++// lineState is what the kernel says of a connection.
++type lineState struct {
++	late        uint32 // packets that have come out of order
++	counts      bool   // whether it says so: Linux 5.4 and later
++	trip, least time.Duration
++	full        bool // much waits for the app to read it: the window may be 0 (setRoom)
++}
 +
 +var (
-+	roomy atomic.Int32   // connections that have the room now
-+	widen = widenReceive // replaced by tests
++	roomy    atomic.Int32   // connections that have the room now
++	widen    = widenReceive // replaced by tests, like the next ones
++	hold     = holdReceive
++	lineNow  = readLineState
++	callIsOn = calls.On
++	roomNow  = time.Now
 +)
 +
-+// roomWriter counts what a server connection brings and widens it once.
++func init() { calls.OnBegin(makeWay) }
++
++// roomOff: no connection is looked at (SetReceiveRoom).
++var roomOff atomic.Bool
++
++// SetReceiveRoom turns the larger room off and on (on unless told), for the connections that begin from now on: the
++// embedder's way back without a new build.
++func SetReceiveRoom(on bool) { roomOff.Store(!on) }
++
++func newRoomWriter(w buf.Writer, conn net.Conn) *roomWriter {
++	r := &roomWriter{Writer: w, conn: conn, left: roomAfter}
++	if roomOff.Load() {
++		r.left = 0 // never looks
++	}
++	return r
++}
++
++// downloads has every connection that has brought roomAfter bytes, until it is over.
++var downloads = struct {
++	sync.Mutex
++	looked map[*roomWriter]time.Time // its last look
++}{looked: map[*roomWriter]time.Time{}}
++
++// roomWriter counts what a server connection brings, looks at roomAfter bytes and then every roomAgain, and gives it the
++// room or takes it back.
 +type roomWriter struct {
 +	buf.Writer
 +	conn net.Conn
 +	left int
-+	wide bool
++	all  atomic.Int64 // what it has brought
++	// guarded by downloads
++	tcp   *net.TCPConn
++	seen  uint32        // out of order at the last look
++	lossy int           // looks in a row that have found new ones
++	needs bool          // roomLossy were, and no other download has run since: it keeps the room beside a call
++	least time.Duration // its shortest round trip
++	wide  bool          // it has the room
++	never bool          // the system gives it none
++	most  int           // its buffer with the room,
++	usual int           // and without
++	back  bool          // it gives the room back until the call is over,
++	due   int64         // once it has brought so many bytes
 +}
 +
 +func (w *roomWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 +	if w.left > 0 {
-+		if w.left -= int(mb.Len()); w.left <= 0 {
-+			w.widen()
++		n := int(mb.Len())
++		w.all.Add(int64(n))
++		if w.left -= n; w.left <= 0 {
++			w.look()
 +		}
 +	}
 +	return w.Writer.WriteMultiBuffer(mb)
 +}
 +
-+func (w *roomWriter) widen() {
++func (w *roomWriter) look() {
 +	raw, _, _ := proxy.UnwrapRawConn(w.conn)
 +	tcp, ok := raw.(*net.TCPConn)
 +	if !ok {
 +		return
 +	}
-+	if w.wide = roomy.Add(1) <= roomConns && widen(tcp, roomWanted); !w.wide {
-+		roomy.Add(-1)
++	w.left = roomAgain
++	line := lineNow(tcp)
++	downloads.Lock()
++	defer downloads.Unlock()
++	w.tcp = tcp
++	switch {
++	case !w.alone():
++		w.lossy, w.needs = 0, false
++	case line.counts && line.late-w.seen >= roomLate:
++		w.lossy++
++		w.needs = w.needs || w.lossy >= roomLossy
++	default:
++		w.lossy = 0
++	}
++	if line.counts {
++		w.seen = line.late
++	}
++	w.settle(line)
++	if rest := w.due - w.all.Load(); w.back && rest > 0 {
++		w.left = int(min(rest, roomAgain))
 +	}
 +}
 +
-+// done gives the place to another connection; the connection brings nothing any more.
++// alone notes that this download goes on, and tells whether no other has looked in the last roomBeside: none brings
++// roomAgain in that time.
++func (w *roomWriter) alone() bool {
++	now, alone := roomNow(), true
++	for other, at := range downloads.looked {
++		if other != w && now.Sub(at) < roomBeside {
++			alone = false
++		}
++	}
++	downloads.looked[w] = now
++	return alone
++}
++
++// settle gives the connection the room or takes it back. downloads is locked.
++func (w *roomWriter) settle(line lineState) {
++	if line.least > 0 && (w.least == 0 || line.least < w.least) {
++		w.least = line.least
++	}
++	call := callIsOn() && !w.needs
++	switch all := w.all.Load(); {
++	case w.wide && w.back && !call:
++		w.back = !hold(w.tcp, w.most, w.most)
++	case w.wide && w.back && all >= w.due:
++		hold(w.tcp, w.usual, w.most)
++		w.due = math.MaxInt64
++	case w.wide && !w.back && call && queueStands(line):
++		// Not at once: in the lab three downloads beside the call were 6 to 8 % slower so, with losses.
++		w.back, w.due = true, all+int64(w.most/2)
++	case !w.wide && !w.never && !call && !line.full && roomy.Load() < roomConns:
++		if w.most, w.usual, w.wide = widen(w.tcp, roomWanted); w.wide {
++			roomy.Add(1)
++		} else {
++			w.never = true
++		}
++	}
++}
++
++// queueStands: what is on the way waits in the line's queue. Where it does not (a line faster than the downloads), the
++// room makes no call later.
++func queueStands(line lineState) bool {
++	least := line.least
++	for w := range downloads.looked {
++		if w.least > 0 {
++			least = min(least, w.least)
++		}
++	}
++	return line.trip == 0 || least == 0 || line.trip-least >= roomQueue
++}
++
++// makeWay: a call begins.
++func makeWay() {
++	downloads.Lock()
++	defer downloads.Unlock()
++	for w := range downloads.looked {
++		w.settle(lineNow(w.tcp))
++	}
++}
++
++// done: the connection brings nothing any more. It is no download any longer, and its place is free for another.
 +func (w *roomWriter) done() {
++	downloads.Lock()
++	defer downloads.Unlock()
++	delete(downloads.looked, w)
 +	if w.wide {
 +		w.wide = false
 +		roomy.Add(-1)
@@ -9562,38 +10277,62 @@
 +}
 --- /dev/null
 +++ b/proxy/vless/outbound/receive_room_linux.go
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,102 @@
 +package outbound
 +
 +import (
 +	"net"
++	"time"
 +
 +	"golang.org/x/sys/unix"
 +)
 +
 +// widenReceive lets the connection hold want bytes, or as much as the system lets an app ask for, when that is more than
 +// it would give by itself. A size set by hand ends the kernel's own growth for that connection, so where the kernel's
-+// own limit is unknown, a connection that has grown past half of it is left alone.
-+func widenReceive(conn *net.TCPConn, want int) bool {
++// own limit is unknown, a connection that has grown past half of it is left alone. most is what it can hold now, usual
++// what the kernel would have let it grow to, or what it had where that is unknown.
++func widenReceive(conn *net.TCPConn, want int) (most, usual int, wide bool) {
 +	itself, room := receiveLimits(want)
 +	if room <= itself {
++		return 0, 0, false
++	}
++	usual = itself
++	if raw, err := conn.SyscallConn(); err == nil {
++		_ = raw.Control(func(fd uintptr) {
++			has, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
++			if err != nil || has >= room || itself == 0 && has > room/2 {
++				return
++			}
++			if itself == 0 {
++				usual = has
++			}
++			wide = setRoom(int(fd), room, room)
++		})
++	}
++	return room, usual, wide
++}
++
++// holdReceive sets what a connection with the room can hold. A smaller buffer brings the window down on every kernel, but
++// takes nothing back that the server may send already, so it holds one round trip later.
++func holdReceive(conn *net.TCPConn, buffer, room int) bool {
++	held := false
++	if raw, err := conn.SyscallConn(); err == nil {
++		_ = raw.Control(func(fd uintptr) { held = setRoom(int(fd), buffer, room) })
++	}
++	return held
++}
++
++// setRoom sets the buffer, and lets the window grow to half the room: it was held to the buffer that there was when the
++// connection began. With a smaller buffer it stays so: the buffer alone brings the window down (README.md). It is not set
++// again to what it is: from Linux 5.15 until the cure 58d3aade20cd (6.1.68, 6.6.7) the kernel takes the window of this
++// moment for the largest, and where that is 0, because the app does not read, the connection never brings anything again.
++// So a download gets the room only at a look at which little waits to be read.
++func setRoom(fd, buffer, room int) bool {
++	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, buffer/2) != nil { // the kernel doubles it
 +		return false
 +	}
-+	raw, err := conn.SyscallConn()
-+	if err != nil {
-+		return false
-+	}
-+	wide := false
-+	_ = raw.Control(func(fd uintptr) {
-+		if has, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF); err != nil || has >= room || itself == 0 && has > room/2 {
-+			return
-+		}
-+		if unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, room/2) == nil { // the kernel doubles it
-+			// The window was held to the room there was when the connection began.
-+			wide = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, room/2) == nil
-+		}
-+	})
-+	return wide
++	now, err := unix.GetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP)
++	return err == nil && now == room/2 || unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, room/2) == nil
 +}
 +
 +// receiveLimits asks a socket that never connects: the most the kernel gives a connection by itself on the present
@@ -9616,15 +10355,42 @@
 +	}
 +	return itself, asked
 +}
++
++// readLineState reads TCP_INFO and what waits to be read. An eighth of the buffer is far from a window of 0, also where
++// small packets fill it to a quarter with data.
++func readLineState(conn *net.TCPConn) (line lineState) {
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		return line
++	}
++	_ = raw.Control(func(fd uintptr) {
++		info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
++		if err != nil {
++			return
++		}
++		if waits, err := unix.IoctlGetInt(int(fd), unix.SIOCINQ); err == nil {
++			has, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
++			line.full = err == nil && waits > has/8
++		}
++		line.trip = time.Duration(info.Rcv_rtt) * time.Microsecond
++		line.least = time.Duration(info.Min_rtt) * time.Microsecond
++		// Snd_wnd came with the same kernel as the counter and stands behind it. It is 0 only while the server takes nothing
++		// more: that look counts as if the kernel did not say.
++		line.late, line.counts = info.Rcv_ooopack, info.Snd_wnd > 0
++	})
++	return line
++}
 --- /dev/null
 +++ b/proxy/vless/outbound/receive_room_linux_test.go
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,250 @@
 +package outbound
 +
 +import (
++	"fmt"
 +	"io"
 +	"net"
 +	"testing"
++	"time"
 +
 +	"golang.org/x/sys/unix"
 +
@@ -9644,7 +10410,7 @@
 +	return n
 +}
 +
-+// Only a connection that has brought roomAfter bytes gets more room, once, and only where the system would give less by
++// Only a connection that has brought roomFrom bytes on a line that loses packets gets more room, once, and only where the system would give less by
 +// itself and allows that much.
 +func TestALongDownloadGetsMoreRoom(t *testing.T) {
 +	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -9659,6 +10425,10 @@
 +	defer conn.Close()
 +	tcp, before := conn.(*net.TCPConn), room(t, conn.(*net.TCPConn))
 +
++	defer func(line func(*net.TCPConn) lineState, call func() bool) { lineNow, callIsOn = line, call }(lineNow, callIsOn)
++	n := uint32(0)
++	lineNow = func(*net.TCPConn) lineState { n += roomLate; return lineState{late: n, counts: true} }
++	callIsOn = func() bool { return true }
 +	itself, asked := receiveLimits(roomWanted)
 +	w := &roomWriter{Writer: buf.Discard, conn: conn, left: roomAfter}
 +	defer w.done()
@@ -9671,7 +10441,7 @@
 +			}
 +		}
 +	}
-+	write(roomAfter - 1)
++	write(roomFrom - 1)
 +	if got := room(t, tcp); got != before {
 +		t.Fatalf("the room changed from %d to %d before the connection had brought enough", before, got)
 +	}
@@ -9692,7 +10462,7 @@
 +	}
 +	defer other.Close()
 +	before = room(t, other.(*net.TCPConn))
-+	if widenReceive(other.(*net.TCPConn), 8<<10) {
++	if _, _, wide := widenReceive(other.(*net.TCPConn), 8<<10); wide {
 +		t.Fatal("widened although the system gives more by itself")
 +	}
 +	if got := room(t, other.(*net.TCPConn)); got != before {
@@ -9705,9 +10475,167 @@
 +func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
 +
 +var _ io.Reader = zeros{}
++
++// The kernel says from 5.4 on how many packets came out of order; before that the question is answered with "unknown",
++// not with none. In an app on Android this also shows whether the system lets it ask.
++func TestKernelTellsPacketsOutOfOrder(t *testing.T) {
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	go func() {
++		if conn, err := listener.Accept(); err == nil {
++			_, _ = conn.Write([]byte("hello"))
++			_, _ = io.Copy(io.Discard, conn)
++			conn.Close()
++		}
++	}()
++	conn, err := net.Dial("tcp4", listener.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	if _, err := io.ReadFull(conn, make([]byte, 5)); err != nil {
++		t.Fatal(err)
++	}
++	release := kernelRelease(t)
++	line := readLineState(conn.(*net.TCPConn))
++	n, known := line.late, line.counts
++	if line.least <= 0 {
++		t.Fatalf("kernel %v: no shortest round trip", release)
++	}
++	t.Logf("kernel %v: %d out of order, known %v", release, n, known)
++	if want := release[0] > 5 || release[0] == 5 && release[1] >= 4; known != want || n != 0 {
++		t.Fatalf("kernel %v: %d out of order, known %v, want 0 and %v", release, n, known, want)
++	}
++}
++
++// A connection whose app does not read is full, one that has nothing waiting is not.
++func TestFullWhileTheAppDoesNotRead(t *testing.T) {
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	near, err := net.Dial("tcp4", listener.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer near.Close()
++	far, err := listener.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer far.Close()
++	tcp := near.(*net.TCPConn)
++	if readLineState(tcp).full {
++		t.Fatal("full with nothing sent")
++	}
++	n := int64(room(t, tcp)/4 + 1)
++	go func() { _, _ = far.Write(make([]byte, n)) }()
++	for end := time.Now().Add(20 * time.Second); !readLineState(tcp).full; time.Sleep(time.Millisecond) {
++		if time.Now().After(end) {
++			t.Fatal("not full although nothing was read")
++		}
++	}
++	if _, err := io.CopyN(io.Discard, near, n); err != nil {
++		t.Fatal(err)
++	}
++	if readLineState(tcp).full {
++		t.Fatal("full with everything read")
++	}
++}
++
++// The server may send no more than a smaller buffer holds. Its side says so from Linux 5.4 on; on Android 10's 4.14 it was
++// seen with a line of 200 ms (README.md). Over loopback the window goes up and down with what waits to be read, so that it
++// grows again is not tested here.
++func TestASmallerBufferReachesTheServer(t *testing.T) {
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	near, err := net.Dial("tcp4", listener.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer near.Close()
++	far, err := listener.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer far.Close()
++	const reads, read = 512, 256 << 10
++	_ = near.SetReadDeadline(time.Now().Add(time.Minute))
++	widened := make(chan struct{})
++	go func() {
++		piece := make([]byte, 64<<10)
++		for sent := 0; ; sent += len(piece) {
++			if sent == reads*read {
++				<-widened // all is read when the room is given, as settle does: before Linux 6.1.68 a window of 0 stays 0 for good (setRoom)
++			}
++			if _, err := far.Write(piece); err != nil {
++				return
++			}
++		}
++	}()
++	tcp := near.(*net.TCPConn)
++	raw, err := far.(*net.TCPConn).SyscallConn()
++	if err != nil {
++		t.Fatal(err)
++	}
++	// largest reads on and says what the server may have on the way at the most; at one moment it is less, by what waits here.
++	largest := func() (window int) {
++		t.Helper()
++		for i := range reads {
++			if _, err := io.CopyN(io.Discard, near, read); err != nil {
++				t.Fatal(err)
++			}
++			_ = raw.Control(func(fd uintptr) {
++				if info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO); err == nil && i >= 128 {
++					window = max(window, int(info.Snd_wnd))
++				}
++			})
++		}
++		return window
++	}
++	largest()
++	release := kernelRelease(t)
++	itself, asked := receiveLimits(roomWanted)
++	most, usual, wide := widenReceive(tcp, roomWanted)
++	close(widened)
++	if wide != (asked > itself) || wide && (most != asked || usual <= 0 || usual >= most || itself > 0 && usual != itself) {
++		t.Fatalf("widened %v, %d instead of %d; by itself %d, asked %d", wide, most, usual, itself, asked)
++	}
++	for _, buffer := range []int{512 << 10, 512 << 10, 2 << 20, 512 << 10} {
++		if !holdReceive(tcp, buffer, roomWanted) {
++			t.Fatal("the kernel refused the buffer")
++		}
++		if got := room(t, tcp); got != buffer {
++			t.Fatalf("buffer %d, want %d", got, buffer)
++		}
++		if got := largest(); got > buffer {
++			t.Fatalf("kernel %v: with a buffer of %d the server may send %d", release, buffer, got)
++		}
++	}
++	t.Logf("kernel %v: widened %v (%d instead of %d)", release, wide, most, usual)
++}
++
++func kernelRelease(t *testing.T) (version [2]int) {
++	t.Helper()
++	var name unix.Utsname
++	if err := unix.Uname(&name); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := fmt.Sscanf(unix.ByteSliceToString(name.Release[:]), "%d.%d", &version[0], &version[1]); err != nil {
++		t.Fatal(err)
++	}
++	return version
++}
 --- /dev/null
 +++ b/proxy/vless/outbound/receive_room_other.go
-@@ -0,0 +1,8 @@
+@@ -0,0 +1,12 @@
 +//go:build !linux
 +
 +package outbound
@@ -9715,21 +10643,28 @@
 +import "net"
 +
 +// widenReceive: Windows and macOS give a connection enough by themselves.
-+func widenReceive(*net.TCPConn, int) bool { return false }
++func widenReceive(*net.TCPConn, int) (most, usual int, wide bool) { return 0, 0, false }
++
++func holdReceive(_ *net.TCPConn, _, _ int) bool { return false }
++
++func readLineState(*net.TCPConn) lineState { return lineState{} }
 --- /dev/null
 +++ b/proxy/vless/outbound/receive_room_test.go
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,650 @@
 +package outbound
 +
 +import (
 +	"context"
++	"io"
 +	gonet "net"
 +	"slices"
 +	"sync"
++	"sync/atomic"
 +	"testing"
 +	"time"
 +
 +	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/calls"
 +	xnet "github.com/xtls/xray-core/common/net"
 +	"github.com/xtls/xray-core/common/protocol"
 +	"github.com/xtls/xray-core/common/session"
@@ -9739,15 +10674,21 @@
 +	"github.com/xtls/xray-core/transport/internet/stat"
 +)
 +
-+// sizeServer is dialed over a real TCP connection, answers with size bytes and ends when the test says so.
++// sizeServer is dialed over a real TCP connection, takes what is sent to it, answers with size bytes and ends when the
++// test says so, or at once.
 +type sizeServer struct {
 +	pipeServer
 +	listener gonet.Listener
 +	size     int
++	leaves   bool
 +	end      chan struct{}
 +}
 +
++var oneDial sync.Mutex
++
 +func (s sizeServer) Dial(context.Context, xnet.Destination) (stat.Connection, error) {
++	oneDial.Lock() // the next connection accepted is this one
++	defer oneDial.Unlock()
 +	near, err := gonet.Dial("tcp", s.listener.Addr().String())
 +	if err != nil {
 +		return nil, err
@@ -9756,10 +10697,13 @@
 +	if err != nil {
 +		return nil, err
 +	}
++	go func() { _, _ = io.Copy(io.Discard, far) }()
 +	go func() {
 +		defer far.Close()
-+		_, _ = far.Write(make([]byte, 2+s.size)) // version 0, no addons, the answer
-+		<-s.end
++		_, err := far.Write(make([]byte, 2+s.size)) // version 0, no addons, the answer
++		if err == nil && !s.leaves {                // a busy computer may refuse it: no buffer space
++			<-s.end
++		}
 +	}()
 +	return near, nil
 +}
@@ -9769,6 +10713,7 @@
 +	n    int
 +	want int
 +	full chan struct{}
++	fail bool // the app takes no more than want
 +}
 +
 +func (c *countAll) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -9779,84 +10724,373 @@
 +		c.full = nil
 +	}
 +	buf.ReleaseMulti(mb)
++	if c.fail && c.n >= c.want {
++		return io.ErrClosedPipe
++	}
 +	return nil
 +}
 +
-+// Through the outbound itself, on every system: a connection asks for more room once it has brought roomAfter bytes and
-+// not before, no more than roomConns have it at a time, and one that ends gives its place back.
-+func TestOnlyLongDownloadsAskForRoom(t *testing.T) {
-+	var mu sync.Mutex
-+	var asked []int
-+	defer func(was func(*gonet.TCPConn, int) bool) { widen = was }(widen)
-+	widen = func(_ *gonet.TCPConn, want int) bool {
-+		mu.Lock()
-+		defer mu.Unlock()
-+		asked = append(asked, want)
++// roomTest makes the clock the test's own, has a call on all the time, lets every look find new losses and a full queue,
++// and counts who asks for room.
++type roomTest struct {
++	t        *testing.T
++	listener gonet.Listener
++	clock    atomic.Int64 // nanoseconds
++	lost     atomic.Uint32
++	mu       sync.Mutex
++	asked    []int
++	held     []int // the buffers set afterwards
++}
++
++// What a connection can hold with the room and without.
++const (
++	roomMost  = roomWanted
++	roomUsual = 2 << 20
++)
++
++func newRoomTest(t *testing.T) *roomTest {
++	r := &roomTest{t: t}
++	wasWiden, wasHold, wasLine, wasCall, wasNow := widen, hold, lineNow, callIsOn, roomNow
++	t.Cleanup(func() { widen, hold, lineNow, callIsOn, roomNow = wasWiden, wasHold, wasLine, wasCall, wasNow })
++	widen = func(_ *gonet.TCPConn, want int) (int, int, bool) {
++		r.mu.Lock()
++		defer r.mu.Unlock()
++		r.asked = append(r.asked, want)
++		return roomMost, roomUsual, true
++	}
++	hold = func(_ *gonet.TCPConn, buffer, room int) bool {
++		if room != roomMost {
++			r.t.Errorf("a room of %d", room)
++		}
++		r.mu.Lock()
++		defer r.mu.Unlock()
++		r.held = append(r.held, buffer)
 +		return true
 +	}
-+	listener, err := gonet.Listen("tcp", "127.0.0.1:0")
-+	if err != nil {
++	callIsOn = func() bool { return true }
++	lineNow = func(*gonet.TCPConn) lineState { return lineState{late: r.lost.Add(roomLate), counts: true} }
++	roomNow = func() time.Time { return time.Unix(1, r.clock.Load()) }
++	var err error
++	if r.listener, err = gonet.Listen("tcp", "127.0.0.1:0"); err != nil {
 +		t.Fatal(err)
 +	}
-+	defer listener.Close()
-+	// start brings size bytes through a connection and leaves it open; the function it returns ends it.
-+	start := func(size int) (end func()) {
-+		h := &Handler{policyManager: quickPolicy{}, server: &protocol.ServerSpec{
-+			Destination: xnet.TCPDestination(xnet.ParseAddress("198.51.100.1"), 443),
-+			User:        &protocol.MemoryUser{Account: &vless.MemoryAccount{ID: protocol.NewID(uuid.New())}},
-+		}}
-+		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
-+			Target: xnet.TCPDestination(xnet.ParseAddress("198.51.100.10"), 80),
-+		}})
-+		server := sizeServer{listener: listener, size: size, end: make(chan struct{})}
-+		full, over := make(chan struct{}), make(chan struct{})
-+		go func() {
-+			defer close(over)
-+			_ = h.Process(ctx, &transport.Link{Reader: &heldReader{hold: server.end}, Writer: &countAll{want: size, full: full}}, server)
-+		}()
-+		select {
-+		case <-full:
-+		case <-time.After(20 * time.Second):
-+			t.Error("the answer did not come")
++	t.Cleanup(func() { r.listener.Close() })
++	return r
++}
++
++func (r *roomTest) pass(d time.Duration) { r.clock.Add(int64(d)) }
++func (r *roomTest) asks() []int          { r.mu.Lock(); defer r.mu.Unlock(); return slices.Clone(r.asked) }
++func (r *roomTest) buffers() []int {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return slices.Clone(r.held)
++}
++
++// wantNone waits until no connection counts as a download or has the room: Process returns with the first of its two
++// directions that fails, the other one follows.
++func (r *roomTest) wantNone() {
++	r.t.Helper()
++	for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
++		downloads.Lock()
++		n, wide := len(downloads.looked), roomy.Load()
++		downloads.Unlock()
++		if n == 0 && wide == 0 {
++			return
 +		}
-+		return func() {
-+			close(server.end)
-+			select {
-+			case <-over:
-+			case <-time.After(20 * time.Second):
-+				t.Error("the connection did not end")
-+			}
-+			_ = h.Close()
++		if time.Now().After(end) {
++			r.t.Fatalf("%d downloads and %d places left after every connection ended", n, wide)
 +		}
 +	}
-+	asks := func() []int { mu.Lock(); defer mu.Unlock(); return slices.Clone(asked) }
++}
 +
-+	start(roomAfter - 1)()
-+	if got := asks(); len(got) != 0 {
-+		t.Fatalf("a connection that brought less than roomAfter asked for room: %v", got)
++// process sends size bytes up through the outbound to the server and brings its answer to the app.
++func (r *roomTest) process(ctx context.Context, up int, server sizeServer, app buf.Writer) {
++	h := &Handler{policyManager: quickPolicy{}, server: &protocol.ServerSpec{
++		Destination: xnet.TCPDestination(xnet.ParseAddress("198.51.100.1"), 443),
++		User:        &protocol.MemoryUser{Account: &vless.MemoryAccount{ID: protocol.NewID(uuid.New())}},
++	}}
++	defer h.Close()
++	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: xnet.TCPDestination(xnet.ParseAddress("198.51.100.10"), 80)}})
++	_ = h.Process(ctx, &transport.Link{Reader: &heldReader{size: up, hold: server.end}, Writer: app}, server)
++}
++
++// start brings up bytes to a server and down bytes from it and leaves the connection open; the function it returns ends
++// it.
++func (r *roomTest) start(up, down int) (end func()) {
++	r.t.Helper()
++	server := sizeServer{listener: r.listener, size: down, end: make(chan struct{})}
++	full, over := make(chan struct{}), make(chan struct{})
++	go func() {
++		defer close(over)
++		r.process(context.Background(), up, server, &countAll{want: down, full: full})
++	}()
++	select {
++	case <-full:
++	case <-time.After(20 * time.Second):
++		r.t.Fatal("the answer did not come")
++	}
++	return func() {
++		close(server.end)
++		select {
++		case <-over:
++		case <-time.After(20 * time.Second):
++			r.t.Error("the connection did not end")
++		}
++	}
++}
++
++// roomFrom is the least a connection has brought when it asks for room beside a call, if every look finds new losses and it is alone;
++// roomSure is enough for it however the data is cut into pieces.
++const (
++	roomFrom = roomAfter + (roomLossy-1)*roomAgain
++	roomSure = roomFrom + roomAgain/2
++)
++
++// Through the outbound itself, on every system: a connection asks for more room after roomLossy looks and not before, no
++// more than roomConns have it at a time, and one that ends gives its place back.
++func TestOnlyLongDownloadsAskForRoom(t *testing.T) {
++	r := newRoomTest(t)
++	r.start(0, roomFrom-1)()
++	if got := r.asks(); len(got) != 0 {
++		t.Fatalf("a connection that brought less than roomFrom asked for room: %v", got)
 +	}
 +	var ends []func()
 +	for range roomConns + 2 {
-+		ends = append(ends, start(2*roomAfter))
++		ends = append(ends, r.start(0, roomSure))
++		r.pass(roomBeside) // it is idle now
 +	}
-+	if got := asks(); len(got) != roomConns || got[0] != roomWanted {
++	if got := r.asks(); len(got) != roomConns || got[0] != roomWanted {
 +		t.Fatalf("%d long downloads asked for %v, want %d times %d", len(ends), got, roomConns, roomWanted)
 +	}
 +	for _, end := range ends {
 +		end()
 +	}
-+	if n := roomy.Load(); n != 0 {
-+		t.Fatalf("%d places still taken after every connection ended", n)
-+	}
-+	start(roomAfter)()
-+	if got := asks(); len(got) != roomConns+1 {
++	r.wantNone()
++	r.start(0, roomSure)()
++	if got := r.asks(); len(got) != roomConns+1 {
 +		t.Fatalf("a download after the others ended did not ask for room: %v", got)
++	}
++	r.wantNone()
++}
++
++// What goes up is no download: it neither asks for room nor keeps another from it.
++func TestAnUploadIsNoOtherDownload(t *testing.T) {
++	r := newRoomTest(t)
++	upload := r.start(3*roomAfter, 1000)
++	if got := r.asks(); len(got) != 0 {
++		t.Fatalf("an upload asked for room: %v", got)
++	}
++	r.start(0, roomSure)()
++	if got := r.asks(); len(got) != 1 {
++		t.Fatalf("a download beside an upload asked for %v", got)
++	}
++	upload()
++	r.wantNone()
++}
++
++// However connections end (the server leaves, the app takes no more, the request is given up), none of them counts as
++// a running download afterwards: otherwise nobody would get the room any more.
++func TestBrokenDownloadsDoNotCount(t *testing.T) {
++	r := newRoomTest(t)
++	clock := roomNow
++	roomNow = func() time.Time { r.pass(roomBeside); return clock() } // every look finds the others idle: some get the room
++	var wait sync.WaitGroup
++	for i := range 24 {
++		wait.Go(func() {
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			server := sizeServer{listener: r.listener, size: 2 * roomSure, end: make(chan struct{})}
++			app := &countAll{want: roomAfter + i%7*roomAgain/2, full: make(chan struct{})}
++			switch full := app.full; i % 4 {
++			case 0:
++				server.leaves = true
++			case 1:
++				app.fail = true
++			case 2:
++				go func() { <-full; cancel() }()
++			case 3:
++				go func() { <-full; close(server.end) }()
++			}
++			if i%4 != 3 {
++				defer close(server.end)
++			}
++			over := make(chan struct{})
++			go func() { defer close(over); r.process(ctx, 0, server, app) }()
++			select {
++			case <-over:
++			case <-time.After(20 * time.Second):
++				t.Errorf("connection %d did not end", i)
++			}
++		})
++	}
++	wait.Wait()
++	r.wantNone()
++	roomNow = clock
++	before := len(r.asks())
++	if before == 0 {
++		t.Fatal("none of them had the room")
++	}
++	r.start(0, roomSure)()
++	if got := r.asks(); len(got) != before+1 {
++		t.Fatalf("a download after the broken ones did not ask for room: %v", got[before:])
 +	}
 +}
 +
-+// heldReader gives a request, then nothing until the connection is over.
++// With SetReceiveRoom(false) a connection is never looked at, however long and lossy; one that begins after it is on
++// again is.
++func TestRoomOff(t *testing.T) {
++	r := newRoomTest(t)
++	SetReceiveRoom(false)
++	defer SetReceiveRoom(true)
++	r.start(0, roomSure)()
++	if got := r.asks(); len(got) != 0 {
++		t.Fatalf("asked for %v", got)
++	}
++	SetReceiveRoom(true)
++	r.start(0, roomSure)()
++	if got := r.asks(); len(got) != 1 {
++		t.Fatalf("on again: %v", got)
++	}
++}
++
++// roomDownload is one connection's roomWriter, without the outbound.
++type roomDownload struct {
++	*roomWriter
++	t *testing.T
++}
++
++func (r *roomTest) download() roomDownload {
++	r.t.Helper()
++	conn, err := gonet.Dial("tcp", r.listener.Addr().String())
++	if err != nil {
++		r.t.Fatal(err)
++	}
++	r.t.Cleanup(func() { conn.Close() })
++	w := newRoomWriter(buf.Discard, conn)
++	r.t.Cleanup(w.done)
++	return roomDownload{w, r.t}
++}
++
++func (d roomDownload) bring(n int) {
++	d.t.Helper()
++	for ; n > 0; n -= buf.Size {
++		b := buf.New()
++		b.Extend(int32(min(n, buf.Size)))
++		if err := d.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
++			d.t.Fatal(err)
++		}
++	}
++}
++
++// Beside a call a connection asks for room after roomLossy looks in a row that found new packets out of order: not without any, not
++// for those of its own start, not where the kernel does not count them, and not again after it has the room.
++func TestRoomOnlyOnALineThatLoses(t *testing.T) {
++	r := newRoomTest(t)
++	const unknown = 1 << 31
++	for _, c := range []struct {
++		name  string
++		lost  []uint32 // the kernel's count at each look; the last one stays
++		looks int      // the look at which it asks for room; 0: never
++	}{
++		{"none", []uint32{0}, 0},
++		{"some at the start", []uint32{1700}, 0},
++		{"at the start, its tail and one more", []uint32{1700, 1714, 2540}, 0}, // seen with a short queue
++		{"always", []uint32{3000, 3000 + roomLate, 3900}, 3},
++		{"now and then", []uint32{800, 1600, 1600, 2400, 3200, 3200 + roomLate - 1, 4000}, 0},
++		{"later", []uint32{0, 0, 0, 700, 1500, 2300}, 6},
++		{"a kernel that does not count", []uint32{unknown}, 0},
++		{"no answer once", []uint32{800, 1600, unknown, 1600, 2400, 3200, 4000}, 7},
++	} {
++		asked, looks := 0, 0
++		widen = func(*gonet.TCPConn, int) (int, int, bool) { asked = looks; return roomMost, roomUsual, true }
++		lineNow = func(*gonet.TCPConn) lineState {
++			looks++
++			n := c.lost[min(looks, len(c.lost))-1]
++			return lineState{late: n, counts: n != unknown}
++		}
++		d := r.download()
++		d.bring(roomAfter - buf.Size)
++		if looks != 0 {
++			t.Fatal("looked before the connection had brought enough")
++		}
++		d.bring(buf.Size + 11*roomAgain)
++		if want := c.looks; asked != want || looks != 12 {
++			t.Errorf("%s: asked at look %d of %d, want %d", c.name, asked, looks, want)
++		}
++		d.done()
++		r.wantNone()
++	}
++}
++
++// Beside a call nobody asks for room while another download runs, and what was lost meanwhile does not count afterwards. Another
++// download is a connection that has brought roomAfter bytes and roomAgain more within the last roomBeside.
++func TestRoomOnlyForTheOnlyDownload(t *testing.T) {
++	const slice = roomBeside / 5
++	for _, c := range []struct {
++		name string
++		// other is what the other connection does before each of the download's looks; it has brought roomAfter before.
++		other func(r *roomTest, d roomDownload, look int)
++		looks int // the look at which the download asks for room; 0: never
++	}{
++		{"runs as fast", func(_ *roomTest, d roomDownload, _ int) { d.bring(roomAgain) }, 0},
++		{"brings just enough", func(_ *roomTest, d roomDownload, look int) {
++			if look%4 == 1 { // every 4 slices
++				d.bring(roomAgain)
++			}
++		}, 0},
++		{"is slower than that", func(_ *roomTest, d roomDownload, look int) {
++			if look%9 == 1 { // every 9 slices: 5 after its look the download is alone
++				d.bring(roomAgain)
++			}
++		}, 8},
++		{"is idle", func(*roomTest, roomDownload, int) {}, 7}, // 5 slices after its last look, then roomLossy looks
++		{"closes", func(_ *roomTest, d roomDownload, look int) {
++			if look < 3 {
++				d.bring(roomAgain)
++			} else if look == 3 {
++				d.done()
++			}
++		}, 5},
++		{"is a video in bursts", func(_ *roomTest, d roomDownload, look int) {
++			if look%5 == 1 { // 3 MB, then a pause of 4 slices
++				d.bring(3 * roomAgain)
++			}
++		}, 0},
++		{"has the room itself", func(_ *roomTest, d roomDownload, look int) {
++			d.wide, d.most = true, roomMost
++			d.bring(roomAgain)
++			d.wide = false
++		}, 0},
++	} {
++		t.Run(c.name, func(t *testing.T) {
++			r := newRoomTest(t)
++			other, d := r.download(), r.download()
++			other.bring(roomAfter)
++			d.bring(roomAfter - roomAgain)
++			asked := 0
++			for look := 1; look <= 20 && asked == 0; look++ {
++				r.pass(slice)
++				c.other(r, other, look)
++				before := len(r.asks())
++				d.bring(roomAgain)
++				if len(r.asks()) > before {
++					asked = look
++				}
++			}
++			if asked != c.looks {
++				t.Fatalf("asked at look %d, want %d", asked, c.looks)
++			}
++			d.done()
++			other.done()
++			r.wantNone()
++		})
++	}
++}
++
++// heldReader gives a request of size bytes and a few more, then nothing until the connection is over.
 +type heldReader struct {
 +	sent bool
++	size int
 +	hold <-chan struct{}
 +}
 +
@@ -9865,8 +11099,207 @@
 +		r.sent = true
 +		return buf.MultiBuffer{buf.FromBytes([]byte("ping"))}, nil
 +	}
++	if r.size > 0 {
++		b := buf.New()
++		b.Extend(int32(min(r.size, buf.Size)))
++		r.size -= int(b.Len())
++		return buf.MultiBuffer{b}, nil
++	}
 +	<-r.hold
 +	return nil, context.Canceled
++}
++
++// Without a call every download gets the room at its first look, whatever the line does and whoever else downloads, and
++// gives its place back.
++func TestEveryDownloadHasTheRoomWithoutACall(t *testing.T) {
++	r := newRoomTest(t)
++	callIsOn = func() bool { return false }
++	lineNow = func(*gonet.TCPConn) lineState { return lineState{counts: true} }
++	r.start(0, roomAfter/2)()
++	if got := r.asks(); len(got) != 0 {
++		t.Fatalf("less than a download asked for %v", got)
++	}
++	var ends []func()
++	for range roomConns + 2 {
++		ends = append(ends, r.start(0, roomAfter+roomAgain))
++	}
++	if got := r.asks(); len(got) != roomConns {
++		t.Fatalf("%d downloads asked for %v, want %d", len(ends), got, roomConns)
++	}
++	for _, end := range ends {
++		end()
++	}
++	r.wantNone()
++}
++
++// A download gets no room while much waits for the app to read it, but at the first look at which it does not.
++func TestNoRoomWhileTheAppDoesNotRead(t *testing.T) {
++	r := newRoomTest(t)
++	callIsOn = func() bool { return false }
++	full := true
++	lineNow = func(*gonet.TCPConn) lineState { return lineState{counts: true, full: full} }
++	d := r.download()
++	d.bring(roomAfter + 2*roomAgain)
++	if got := r.asks(); len(got) != 0 {
++		t.Fatalf("asked for %v while the app did not read", got)
++	}
++	full = false
++	d.bring(roomAgain)
++	if got := r.asks(); len(got) != 1 {
++		t.Fatalf("asked for %v when the app read again", got)
++	}
++}
++
++// A call takes the room back at once where the queue stands, later where it stands later, and not from the only download
++// on a line that loses packets: once 2 MB more have come. After the call it has the room again.
++func TestACallTakesTheRoomBack(t *testing.T) {
++	const least = 200 * time.Millisecond
++	for _, c := range []struct {
++		name   string
++		trip   func(look int) time.Duration
++		loses  bool
++		beside bool
++		want   []int // the buffers set for one download: when the call takes the room, and at the first look after it
++	}{
++		{"the queue stands", func(int) time.Duration { return least + roomQueue }, false, false,
++			[]int{roomUsual, roomMost}},
++		{"the kernel does not say", func(int) time.Duration { return 0 }, false, false,
++			[]int{roomUsual, roomMost}},
++		{"no queue", func(int) time.Duration { return least + roomQueue - time.Millisecond }, false, false, nil},
++		{"a queue at the second look", func(look int) time.Duration {
++			if look < 2 {
++				return least
++			}
++			return 2 * least
++		}, false, false, []int{roomMost}},
++		{"the line loses packets", func(int) time.Duration { return 2 * least }, true, false, nil},
++		{"it does, but another download runs", func(int) time.Duration { return 2 * least }, true, true,
++			[]int{roomUsual, roomMost}},
++	} {
++		t.Run(c.name, func(t *testing.T) {
++			r := newRoomTest(t)
++			call, look := false, 0
++			callIsOn = func() bool { return call }
++			lineNow = func(*gonet.TCPConn) lineState {
++				line := lineState{counts: true, trip: c.trip(look), least: least}
++				if c.loses {
++					line.late = r.lost.Add(roomLate)
++				}
++				return line
++			}
++			d := r.download()
++			d.bring(roomAfter + 3*roomAgain)
++			if got := r.asks(); len(got) != 1 {
++				t.Fatalf("asked for %v", got)
++			}
++			other := func() {
++				if c.beside {
++					o := r.download()
++					o.never = true
++					o.bring(roomAfter)
++				}
++			}
++			other()
++			if c.beside {
++				d.bring(roomAgain)
++			}
++			call = true
++			makeWay()
++			for look = 1; look <= 3; look++ {
++				other()
++				d.bring(roomAgain)
++			}
++			call = false
++			d.bring(2 * roomAgain)
++			if got := r.buffers(); !slices.Equal(got, c.want) {
++				t.Fatalf("buffers %v, want %v", got, c.want)
++			}
++			if got := r.asks(); len(got) != 1 {
++				t.Fatalf("asked for %v", got)
++			}
++		})
++	}
++}
++
++// The buffer gets smaller when 2 MB more have come, wherever the last look was; once is enough.
++func TestTheBufferGoesTwoMegabytesLater(t *testing.T) {
++	r := newRoomTest(t)
++	call := false
++	callIsOn = func() bool { return call }
++	lineNow = func(*gonet.TCPConn) lineState { return lineState{counts: true} }
++	d := r.download()
++	d.bring(roomAfter + roomAgain/2)
++	call = true
++	makeWay()
++	for _, step := range []struct {
++		bring int
++		want  []int
++	}{{roomMost/2 - buf.Size, nil}, {buf.Size, []int{roomUsual}}, {3 * roomAgain, []int{roomUsual}}} {
++		d.bring(step.bring)
++		if got := r.buffers(); !slices.Equal(got, step.want) {
++			t.Fatalf("after %d more bytes buffers %v, want %v", step.bring, got, step.want)
++		}
++	}
++}
++
++// A download that began when the queue stood already knows no shorter round trip than that: another's counts.
++func TestTheShortestRoundTripIsThatOfAllDownloads(t *testing.T) {
++	r := newRoomTest(t)
++	call, trip := false, 200*time.Millisecond
++	callIsOn = func() bool { return call }
++	lineNow = func(*gonet.TCPConn) lineState { return lineState{counts: true, trip: trip, least: trip} }
++	first := r.download()
++	first.bring(roomAfter)
++	trip += roomQueue
++	d := r.download()
++	d.bring(roomAfter)
++	first.never = true // only the second one is asked about
++	call = true
++	d.bring(roomAgain + roomMost/2)
++	if got := r.buffers(); !slices.Equal(got, []int{roomUsual}) {
++		t.Fatalf("buffers %v, want %v", got, []int{roomUsual})
++	}
++}
++
++// Where the system gives no room (it gives enough by itself, or refuses), it is asked once.
++func TestASystemWithoutRoomIsAskedOnce(t *testing.T) {
++	r := newRoomTest(t)
++	callIsOn = func() bool { return false }
++	give := widen
++	widen = func(tcp *gonet.TCPConn, want int) (int, int, bool) {
++		give(tcp, want)
++		return 0, 0, false
++	}
++	d := r.download()
++	d.bring(roomAfter + 5*roomAgain)
++	if got := r.asks(); len(got) != 1 {
++		t.Fatalf("asked for %v", got)
++	}
++	d.done()
++	r.wantNone()
++}
++
++// The first small packets both ways make way, without a look at the downloads.
++func TestACallIsSeenAtOnce(t *testing.T) {
++	r := newRoomTest(t)
++	calls.Forget()
++	defer calls.Forget()
++	callIsOn = calls.On
++	d := r.download()
++	d.bring(roomAfter)
++	var flow calls.Flow
++	for range 25 {
++		flow.Up(172)
++		flow.Down(172)
++	}
++	back := func() bool { downloads.Lock(); defer downloads.Unlock(); return d.back }
++	for end := time.Now().Add(20 * time.Second); !back(); time.Sleep(time.Millisecond) {
++		if time.Now().After(end) {
++			t.Fatal("the download kept the room")
++		}
++	}
++	d.done()
++	r.wantNone()
 +}
 --- /dev/null
 +++ b/proxy/vless/outbound/site_names.go
@@ -10046,7 +11479,7 @@
 +}
 --- /dev/null
 +++ b/transport/internet/connect_watch.go
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,106 @@
 +package internet
 +
 +import (
@@ -10056,12 +11489,22 @@
 +	"runtime"
 +	"sync/atomic"
 +	"syscall"
++	"time"
 +)
 +
 +// ConnectWatch tells an embedder whether the TCP connections dialed for a context came about at all (Rantau: the
 +// engine's health check says "dial" for a server that takes none, which waiting does not change, unlike a slow one or
 +// one that does not know the device yet). Put it in the context with ContextWithConnectWatch.
-+type ConnectWatch struct{ started, connected, other atomic.Bool }
++type ConnectWatch struct {
++	// Refused, when set, hears of every dial the other side refused and how long that dial took: Windows asks a refusing
++	// server again by itself for about 2 s inside one dial, the other systems say so at the first answer.
++	Refused func(took time.Duration)
++	// Connected, when set, hears of every TCP handshake that completed and how long it took, a round trip to the other
++	// side unless a packet of it was lost.
++	Connected func(took time.Duration)
++
++	started, connected, other atomic.Bool
++}
 +
 +type connectWatchKey struct{}
 +
@@ -10081,20 +11524,39 @@
 +	return w.started.Load() && !w.connected.Load() && !w.other.Load()
 +}
 +
-+func (w *ConnectWatch) begin() {
++func (w *ConnectWatch) begin() (began time.Time) {
 +	if w != nil {
 +		w.started.Store(true)
++		began = time.Now()
 +	}
++	return began
 +}
 +
-+func (w *ConnectWatch) end(err error) {
++func (w *ConnectWatch) end(began time.Time, err error) {
 +	switch {
 +	case w == nil:
 +	case err == nil:
 +		w.connected.Store(true)
++		if w.Connected != nil {
++			w.Connected(time.Since(began))
++		}
 +	case !notAnswered(err):
 +		w.other.Store(true)
++	case w.Refused != nil && refused(err):
++		w.Refused(time.Since(began))
 +	}
++}
++
++// refused: the other side answered that nothing listens there.
++func refused(err error) bool {
++	var errno syscall.Errno
++	if !errors.As(err, &errno) {
++		return false
++	}
++	if runtime.GOOS == "windows" {
++		return errno == 10061 // WSAECONNREFUSED
++	}
++	return errno == syscall.ECONNREFUSED
 +}
 +
 +// notAnswered: the connection failed for want of the other side, or its dial was ended while it waited. "Network is
@@ -10126,7 +11588,7 @@
 +}
 --- /dev/null
 +++ b/transport/internet/connect_watch_test.go
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,93 @@
 +package internet
 +
 +import (
@@ -10138,6 +11600,7 @@
 +	"runtime"
 +	"syscall"
 +	"testing"
++	"time"
 +
 +	xnet "github.com/xtls/xray-core/common/net"
 +)
@@ -10164,16 +11627,27 @@
 +	if !watch.NoConnection() {
 +		t.Fatal("a dial without an answer so far")
 +	}
-+	if err := dial(ctx); err != nil || watch.NoConnection() {
-+		t.Fatal("connected", err)
++	connected := 0
++	watch.Connected = func(took time.Duration) {
++		if connected++; took <= 0 || took > 10*time.Second {
++			t.Error("connected after", took)
++		}
++	}
++	if err := dial(ctx); err != nil || watch.NoConnection() || connected != 1 {
++		t.Fatal("connected", err, connected)
 +	}
 +	ln.Close()
-+	if err := dial(ctx); err == nil || watch.NoConnection() {
-+		t.Fatal("one connection was made, whatever came after", err)
++	if err := dial(ctx); err == nil || watch.NoConnection() || connected != 1 {
++		t.Fatal("one connection was made, whatever came after", err, connected)
 +	}
-+	*watch = ConnectWatch{}
-+	if err := dial(ctx); err == nil || !watch.NoConnection() {
-+		t.Fatal("refused", err)
++	heard := 0
++	*watch = ConnectWatch{Refused: func(took time.Duration) {
++		if heard++; took <= 0 || took > 10*time.Second {
++			t.Error("refused after", took)
++		}
++	}}
++	if err := dial(ctx); err == nil || !watch.NoConnection() || heard != 1 {
++		t.Fatal("refused", err, heard)
 +	}
 +	if err := dial(context.Background()); err == nil { // no watch: nothing to tell
 +		t.Fatal("connected to a closed port")
@@ -10190,17 +11664,19 @@
 +		{os.ErrDeadlineExceeded, true}, {context.Canceled, true}, {fmt.Errorf("dial: %w", context.DeadlineExceeded), true},
 +		{syscall.EPERM, false}, {syscall.EADDRNOTAVAIL, false}, {errors.New("failed to apply external controller"), false},
 +	} {
-+		*watch = ConnectWatch{}
-+		watch.begin()
-+		watch.end(&net.OpError{Op: "dial", Err: c.err})
++		heard := false
++		*watch = ConnectWatch{Refused: func(time.Duration) { heard = true }}
++		watch.end(watch.begin(), &net.OpError{Op: "dial", Err: c.err})
 +		if watch.NoConnection() != c.want {
 +			t.Errorf("%v: %v", c.err, !c.want)
++		}
++		if heard != (c.err == refused) { // a dial without an answer may have met a slow server
++			t.Errorf("%v: refused %v", c.err, heard)
 +		}
 +	}
 +	// One try without a network, the next without an answer: not the server's failure either.
 +	*watch = ConnectWatch{}
-+	watch.begin()
-+	watch.end(&net.OpError{Op: "dial", Err: unreachable})
++	watch.end(watch.begin(), &net.OpError{Op: "dial", Err: unreachable})
 +	watch.begin()
 +	if watch.NoConnection() {
 +		t.Error("a device that had no network a moment ago")
@@ -10725,7 +12201,7 @@
 +}
 --- /dev/null
 +++ b/transport/internet/reality/handshake_state_test.go
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,154 @@
 +package reality
 +
 +import (
@@ -10737,6 +12213,7 @@
 +	"crypto/tls"
 +	"crypto/x509"
 +	"crypto/x509/pkix"
++	"fmt"
 +	"io"
 +	"math/big"
 +	"net"
@@ -10745,6 +12222,8 @@
 +
 +	goreality "github.com/xtls/reality"
 +	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	xtls "github.com/xtls/xray-core/transport/internet/tls"
 +)
 +
 +// A verified connection keeps nothing of its handshake (Rantau, 2026-12-10): its key shares' private keys, a 9 KB
@@ -10783,37 +12262,48 @@
 +	go goreality.DetectPostHandshakeRecordsLens(server) // as the TCP listener does
 +	measuredSite(site + " www.example.com 2")           // Chrome's fingerprint asks for h2
 +
-+	raw, err := net.Dial("tcp", l.Addr().String())
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	client := &Config{Fingerprint: "chrome", ServerName: "www.example.com", PublicKey: key.PublicKey().Bytes(), ShortId: shortID}
-+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-+	defer cancel()
-+	conn, err := UClient(raw, client, ctx, xnet.TCPDestination(xnet.LocalHostIP, 443))
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer conn.Close()
-+	u := conn.(*UConn)
-+	if !u.Verified {
-+		t.Fatal("not verified")
-+	}
-+	state := u.HandshakeState
-+	if state.State13.KeyShareKeys != nil || state.Hello != nil || state.ServerHello != nil || state.MasterSecret != nil ||
-+		state.State13.TrafficSecret != nil || state.State13.Transcript != nil {
-+		t.Fatalf("the handshake's state is kept: keys %v, hello %v, server hello %v", state.State13.KeyShareKeys != nil,
-+			state.Hello != nil, state.ServerHello != nil)
-+	}
-+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-+	for _, message := range []string{"hello", string(make([]byte, 40000))} { // the second: several records
-+		if _, err := conn.Write([]byte(message)); err != nil {
-+			t.Fatal(err)
-+		}
-+		got := make([]byte, len(message))
-+		if _, err := io.ReadFull(conn, got); err != nil || string(got) != message {
-+			t.Fatalf("echo of %d bytes: %v", len(message), err)
-+		}
++	// The disguise site (Go's TLS, as Caddy's) follows the client's first suite, so the hello decides the cipher (tls.UChrome).
++	for _, noAES := range []bool{false, true} {
++		t.Run(fmt.Sprintf("noAES=%v", noAES), func(t *testing.T) {
++			defer func(old bool) { xtls.NoAES = old }(xtls.NoAES)
++			xtls.NoAES = noAES
++			raw, err := net.Dial("tcp", l.Addr().String())
++			if err != nil {
++				t.Fatal(err)
++			}
++			client := &Config{Fingerprint: "chrome", ServerName: "www.example.com", PublicKey: key.PublicKey().Bytes(), ShortId: shortID}
++			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
++			defer cancel()
++			conn, err := UClient(raw, client, ctx, xnet.TCPDestination(xnet.LocalHostIP, 443))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer conn.Close()
++			u := conn.(*UConn)
++			if !u.Verified {
++				t.Fatal("not verified")
++			}
++			state := u.HandshakeState
++			if state.State13.KeyShareKeys != nil || state.Hello != nil || state.ServerHello != nil || state.MasterSecret != nil ||
++				state.State13.TrafficSecret != nil || state.State13.Transcript != nil {
++				t.Fatalf("the handshake's state is kept: keys %v, hello %v, server hello %v", state.State13.KeyShareKeys != nil,
++					state.Hello != nil, state.ServerHello != nil)
++			}
++			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
++			for _, message := range []string{"hello", string(make([]byte, 40000))} { // the second: several records
++				if _, err := conn.Write([]byte(message)); err != nil {
++					t.Fatal(err)
++				}
++				got := make([]byte, len(message))
++				if _, err := io.ReadFull(conn, got); err != nil || string(got) != message {
++					t.Fatalf("echo of %d bytes: %v", len(message), err)
++				}
++			}
++			if suite := u.ConnectionState().CipherSuite; noAES && suite != tls.TLS_CHACHA20_POLY1305_SHA256 ||
++				!noAES && protocol.HasAESGCMHardwareSupport && suite != tls.TLS_AES_128_GCM_SHA256 {
++				t.Errorf("cipher suite %x", suite)
++			}
++		})
 +	}
 +}
 +
@@ -10938,6 +12428,15 @@
  	localAddr := c.LocalAddr().String()
  	uConn := &UConn{
  		Config: config,
+@@ -159,7 +169,7 @@
+ 	if fingerprint == nil {
+ 		return nil, errors.New("REALITY: failed to get fingerprint")
+ 	}
+-	uConn.UConn = utls.UClient(c, utlsConfig, *fingerprint)
++	uConn.UConn = tls.UChrome(c, utlsConfig, *fingerprint)
+ 	{
+ 		uConn.BuildHandshakeState()
+ 		hello := uConn.HandshakeState.Hello
 @@ -205,6 +215,9 @@
  		fmt.Printf("REALITY localAddr: %v\tuConn.Verified: %v\n", localAddr, uConn.Verified)
  	}
@@ -11018,9 +12517,9 @@
  
 -	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
 +	watch := connectWatchFrom(ctx)
-+	watch.begin()
++	began := watch.begin()
 +	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
-+	watch.end(err)
++	watch.end(began, err)
 +	if err == nil {
 +		rememberConn(conn) // CloseGoneAddresses
 +	}
@@ -11263,6 +12762,279 @@
 +	}
 +	if pool := (&Config{UseSystemCa: true}).GetTLSConfig().RootCAs; pool == nil || pool.Equal(x509.NewCertPool()) {
 +		t.Fatal("the TLS settings told to use the system's roots have none")
++	}
++}
+--- /dev/null
++++ b/transport/internet/tls/chrome_no_aes.go
+@@ -0,0 +1,85 @@
++package tls
++
++import (
++	"net"
++	"runtime"
++	"slices"
++	_ "unsafe" // for go:linkname
++
++	utls "github.com/refraction-networking/utls"
++	"github.com/refraction-networking/utls/dicttls"
++	"github.com/xtls/xray-core/common/protocol"
++)
++
++// NoAES (Rantau, 2026-12-25): this processor has no AES instructions, so Chrome on it sends its rarer hello.
++var NoAES = noAES(runtime.GOARCH, processorList(), protocol.HasAESGCMHardwareSupport)
++
++// The kernel's list about this process, as Go's runtime read it; empty where it could not, or where there is none.
++//
++//go:linkname processorList runtime.getAuxv
++func processorList() []uintptr
++
++// noAES asks what Chrome asks (BoringSSL's EVP_has_aes_hardware): the processor, not what Go can use. A phone's answer is
++// taken from the kernel's list alone. Where that list was not read, for whatever reason, the answer is not known and
++// every phone must send the usual hello: an app published for Android cannot read it by itself (engine/processor_android.c
++// is what lets it), and then every customer would send the rare one. The 32-bit app always sends the usual hello, as it
++// did before: Go has no AES code there, which says nothing about the phone.
++func noAES(arch string, list []uintptr, found bool) bool {
++	switch arch {
++	case "amd64":
++		return !found // asked of the processor itself
++	case "arm64":
++		const hwcap, aes, pmull = 16, 1 << 3, 1 << 4
++		for i := 0; i+1 < len(list); i += 2 {
++			if list[i] == hwcap {
++				return list[i+1] != 0 && list[i+1]&(aes|pmull) != aes|pmull
++			}
++		}
++	}
++	return false
++}
++
++// UChrome is utls.UClient, except that Chrome's hello is the one that Chrome sends from a processor without AES
++// instructions where this is one: ChaCha20 before AES in each group of cipher suites, and in the ECH extension's
++// GREASE. Seen in Chrome 133.0.6943.137 on Android, whose AES capability was hidden from it, and in Chrome 159; nothing
++// else of the hello differs. A server that follows the client's order (Go's, so Caddy's) then chooses ChaCha20, which costs such a
++// processor about a tenth of AES-GCM's time.
++func UChrome(c net.Conn, config *utls.Config, id utls.ClientHelloID) *utls.UConn {
++	if NoAES && id == utls.HelloChrome_Auto {
++		if spec, err := utls.UTLSIdToSpec(id); err == nil {
++			chachaFirst(&spec)
++			config = config.Clone()
++			config.PreferSkipResumptionOnNilExtension = true // as uTLS sets it for its own Chrome
++			conn := utls.UClient(c, config, utls.HelloCustom)
++			if conn.ApplyPreset(&spec) == nil {
++				return conn
++			}
++		}
++	}
++	return utls.UClient(c, config, id)
++}
++
++func chachaFirst(spec *utls.ClientHelloSpec) {
++	rank := func(suite uint16) int { // each group stays where it is: TLS 1.3, ECDHE with an AEAD, the rest
++		switch suite {
++		case utls.GREASE_PLACEHOLDER:
++			return 0
++		case utls.TLS_CHACHA20_POLY1305_SHA256:
++			return 1
++		case utls.TLS_AES_128_GCM_SHA256, utls.TLS_AES_256_GCM_SHA384:
++			return 2
++		case utls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305, utls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305:
++			return 3
++		case utls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, utls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
++			utls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, utls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:
++			return 4
++		}
++		return 5
++	}
++	slices.SortStableFunc(spec.CipherSuites, func(a, b uint16) int { return rank(a) - rank(b) })
++	for _, extension := range spec.Extensions {
++		if ech, ok := extension.(*utls.GREASEEncryptedClientHelloExtension); ok {
++			ech.CandidateCipherSuites = []utls.HPKESymmetricCipherSuite{{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_CHACHA20_POLY1305}}
++		}
++	}
++}
+--- /dev/null
++++ b/transport/internet/tls/chrome_no_aes_test.go
+@@ -0,0 +1,182 @@
++package tls
++
++import (
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	gotls "crypto/tls"
++	"crypto/x509"
++	"encoding/binary"
++	"math/big"
++	"net"
++	"runtime"
++	"slices"
++	"testing"
++
++	utls "github.com/refraction-networking/utls"
++	"github.com/xtls/xray-core/common/protocol"
++)
++
++// What Chrome 133.0.6943.137 of the Android 16 emulator sent (2026-12-25), as it is and with the processor's AES
++// capability hidden from it (AT_HWCAP): the only two parts of its hello that differed. 0 stands for GREASE.
++var (
++	chromeSuites    = []uint16{0, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x9c, 0x9d, 0x2f, 0x35}
++	chromeSuitesNo  = []uint16{0, 0x1303, 0x1301, 0x1302, 0xcca9, 0xcca8, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xc013, 0xc014, 0x9c, 0x9d, 0x2f, 0x35}
++	chromeECHAead   = uint16(1) // AES-128-GCM
++	chromeECHAeadNo = uint16(3) // ChaCha20-Poly1305
++)
++
++type seenHello struct {
++	suites     []uint16
++	extensions map[uint16]int // type to length; GREASE left out
++	echAead    uint16
++}
++
++func readHello(t *testing.T, raw []byte) (seen seenHello) {
++	t.Helper()
++	grease := func(v uint16) bool { return v&0x0f0f == 0x0a0a && v>>8 == v&0xff }
++	take := func(n int) []byte { part := raw[:n]; raw = raw[n:]; return part }
++	number := func() int { return int(binary.BigEndian.Uint16(take(2))) }
++	take(4 + 2 + 32)
++	take(int(take(1)[0]))
++	for suites := take(number()); len(suites) > 0; suites = suites[2:] {
++		suite := binary.BigEndian.Uint16(suites)
++		if grease(suite) {
++			suite = 0
++		}
++		seen.suites = append(seen.suites, suite)
++	}
++	take(int(take(1)[0]))
++	number()
++	seen.extensions = map[uint16]int{}
++	for len(raw) > 0 {
++		kind := uint16(number())
++		body := take(number())
++		if grease(kind) {
++			continue
++		}
++		seen.extensions[kind] = len(body)
++		if kind == 0xfe0d {
++			seen.echAead = binary.BigEndian.Uint16(body[3:])
++			seen.extensions[kind] = 0 // one of four lengths, drawn for each hello
++		}
++	}
++	return seen
++}
++
++func withNoAES(t *testing.T, value bool) {
++	old := NoAES
++	NoAES = value
++	t.Cleanup(func() { NoAES = old })
++}
++
++// The rare hello is for a processor that is known to have no AES instructions. An Android app whose list Go could not read
++// (processor_android.c of the engine missing, or refused by the phone) sends the usual one, at each start.
++func TestAnUnreadListSendsTheUsualHello(t *testing.T) {
++	const random, page, hwcap, hwcap2, clock = 25, 6, 16, 26, 33
++	arm64 := uintptr(0x1ff) // FP, ASIMD, EVTSTRM, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS
++	arm := uintptr(0x3fb0d6)
++	for _, test := range []struct {
++		name  string
++		arch  string
++		list  []uintptr
++		found bool
++		want  bool
++	}{
++		{"arm64, AES", "arm64", []uintptr{page, 4096, hwcap, arm64, hwcap2, 0, clock, 1}, true, false},
++		{"arm64, no AES", "arm64", []uintptr{page, 4096, hwcap, 0x83, hwcap2, 0}, false, true},
++		{"arm64, AES without PMULL", "arm64", []uintptr{hwcap, 0x8b}, false, true},
++		{"arm64, list not read", "arm64", nil, false, false},
++		{"arm64, list without the processor", "arm64", []uintptr{page, 4096, random, 1}, false, false},
++		{"arm64, an empty answer", "arm64", []uintptr{hwcap, 0}, false, false},
++		{"arm64, half an entry", "arm64", []uintptr{page, 4096, hwcap}, false, false},
++		{"32-bit app, phone with AES", "arm", []uintptr{hwcap, arm, hwcap2, 0x1f}, false, false},
++		{"32-bit app, phone without AES", "arm", []uintptr{hwcap, arm, hwcap2, 0}, false, false},
++		{"32-bit app, list not read", "arm", nil, false, false},
++		{"32-bit app, list without HWCAP2", "arm", []uintptr{hwcap, arm}, false, false},
++		{"PC with AES", "amd64", nil, true, false},
++		{"PC without AES", "amd64", nil, false, true},
++		{"a system without a list (Apple, Windows on ARM)", "arm64", nil, true, false},
++	} {
++		if got := noAES(test.arch, test.list, test.found); got != test.want {
++			t.Errorf("%s: %v, want %v", test.name, got, test.want)
++		}
++	}
++	if runtime.GOARCH == "arm64" && NoAES && len(processorList()) == 0 {
++		t.Error("this process has no list and would send the rare hello")
++	}
++}
++
++func TestChromeHelloFollowsTheProcessor(t *testing.T) {
++	hello := func(noAES bool) seenHello {
++		withNoAES(t, noAES)
++		conn := UChrome(nil, &utls.Config{ServerName: "www.example.com", SessionTicketsDisabled: true}, utls.HelloChrome_Auto)
++		if err := conn.BuildHandshakeState(); err != nil {
++			t.Fatal(err)
++		}
++		return readHello(t, conn.HandshakeState.Hello.Raw)
++	}
++	for range 20 { // GREASE and the order of extensions are drawn for each
++		with, without := hello(false), hello(true)
++		if !slices.Equal(with.suites, chromeSuites) || with.echAead != chromeECHAead {
++			t.Fatalf("with AES: %x, ECH %d", with.suites, with.echAead)
++		}
++		if !slices.Equal(without.suites, chromeSuitesNo) || without.echAead != chromeECHAeadNo {
++			t.Fatalf("without AES: %x, ECH %d", without.suites, without.echAead)
++		}
++		if len(with.extensions) != len(without.extensions) {
++			t.Fatalf("extensions %v, without AES %v", with.extensions, without.extensions)
++		}
++		for kind, size := range with.extensions {
++			if got, there := without.extensions[kind]; !there || got != size {
++				t.Fatalf("extension %d: %d bytes, without AES %d (%v)", kind, size, got, there)
++			}
++		}
++	}
++}
++
++// Go's servers (Caddy too) follow the client's first suite, so the order decides what the connection is encrypted with.
++func TestAGoServerChoosesByTheHello(t *testing.T) {
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"www.example.com"}}
++	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	config := &gotls.Config{Certificates: []gotls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
++	site, err := gotls.Listen("tcp", "127.0.0.1:0", config)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer site.Close()
++	go func() {
++		for {
++			conn, err := site.Accept()
++			if err != nil {
++				return
++			}
++			go func() { _ = conn.(*gotls.Conn).Handshake() }()
++		}
++	}()
++	for noAES, want := range map[bool]uint16{false: utls.TLS_AES_128_GCM_SHA256, true: utls.TLS_CHACHA20_POLY1305_SHA256} {
++		withNoAES(t, noAES)
++		if !noAES && !protocol.HasAESGCMHardwareSupport {
++			continue // the server's side of the choice needs AES instructions here
++		}
++		ours, err := net.Dial("tcp", site.Addr().String())
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer ours.Close()
++		conn := UChrome(ours, &utls.Config{ServerName: "www.example.com", InsecureSkipVerify: true}, utls.HelloChrome_Auto)
++		if err := conn.Handshake(); err != nil {
++			t.Fatal(err)
++		}
++		if got := conn.ConnectionState().CipherSuite; got != want {
++			t.Errorf("no AES %v: %x, want %x", noAES, got, want)
++		}
 +	}
 +}
 --- a/transport/internet/tls/config.go

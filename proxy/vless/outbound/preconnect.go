@@ -43,7 +43,7 @@ const (
 	preconnectRescueForget = 10 * time.Second
 	// How long after its lookup an announced request may still come (Expect).
 	preconnectExpectFor = 3 * time.Second
-	// The most spares, ready or being dialed, for announced requests.
+	// The most spares, ready or being dialed, for announced requests (SetPreconnectAhead takes some away).
 	preconnectBurstMax = 8
 )
 
@@ -341,7 +341,7 @@ func (p *preconnectPool) Expect() {
 		return
 	}
 	p.expected = append(p.expected, now)
-	p.dialLocked(now, min(len(p.expected), preconnectBurstMax))
+	p.dialLocked(now, min(len(p.expected), preconnectBurstMax-int(aheadLess.Load())))
 }
 
 // forgetLocked drops the announced requests that did not come. mu is held.
@@ -568,6 +568,15 @@ var raceOff atomic.Bool
 // with it announced requests (Expect): off,
 // a request without a spare waits for its own dial and nothing else, as before 2026-12-22. The embedder's way back without a new build (the Rantau engine's RACE=off).
 func SetPreconnectRace(on bool) { raceOff.Store(!on) }
+
+// aheadLess is how many fewer than preconnectBurstMax may be dialed for announced requests (SetPreconnectAhead).
+var aheadLess atomic.Int32
+
+// SetPreconnectAhead sets the most spares for the requests announced from now on, up to preconnectBurstMax. With 0
+// announcing does nothing: a request finds a spare or dials.
+func SetPreconnectAhead(most int) {
+	aheadLess.Store(int32(preconnectBurstMax - min(max(most, 0), preconnectBurstMax)))
+}
 
 var errPreconnectClosed = errors.New("the outbound is closed")
 
@@ -826,9 +835,9 @@ func (h *Handler) PrefillPreconnects(dialer internet.Dialer) {
 
 // ExpectRequest announces a request to the server that comes about a round trip from now (preconnectPool.Expect), for an
 // embedder that sees the lookup before it. It returns at once; dialer is the outbound's own handler. Nothing happens
-// while the race is off (SetPreconnectRace), whose waiting the announced request needs.
+// while the race is off (SetPreconnectRace), whose waiting the announced request needs, or with SetPreconnectAhead(0).
 func (h *Handler) ExpectRequest(dialer internet.Dialer) {
-	if h.testpre == 0 || h.reverse != nil || raceOff.Load() {
+	if h.testpre == 0 || h.reverse != nil || raceOff.Load() || aheadLess.Load() == preconnectBurstMax {
 		return
 	}
 	if pool := h.reserve(context.Background(), dialer); pool != nil {

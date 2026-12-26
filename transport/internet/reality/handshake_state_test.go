@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -17,6 +18,8 @@ import (
 
 	goreality "github.com/xtls/reality"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	xtls "github.com/xtls/xray-core/transport/internet/tls"
 )
 
 // A verified connection keeps nothing of its handshake (Rantau, 2026-12-10): its key shares' private keys, a 9 KB
@@ -55,37 +58,48 @@ func TestAVerifiedConnectionDropsItsHandshakeState(t *testing.T) {
 	go goreality.DetectPostHandshakeRecordsLens(server) // as the TCP listener does
 	measuredSite(site + " www.example.com 2")           // Chrome's fingerprint asks for h2
 
-	raw, err := net.Dial("tcp", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := &Config{Fingerprint: "chrome", ServerName: "www.example.com", PublicKey: key.PublicKey().Bytes(), ShortId: shortID}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	conn, err := UClient(raw, client, ctx, xnet.TCPDestination(xnet.LocalHostIP, 443))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	u := conn.(*UConn)
-	if !u.Verified {
-		t.Fatal("not verified")
-	}
-	state := u.HandshakeState
-	if state.State13.KeyShareKeys != nil || state.Hello != nil || state.ServerHello != nil || state.MasterSecret != nil ||
-		state.State13.TrafficSecret != nil || state.State13.Transcript != nil {
-		t.Fatalf("the handshake's state is kept: keys %v, hello %v, server hello %v", state.State13.KeyShareKeys != nil,
-			state.Hello != nil, state.ServerHello != nil)
-	}
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-	for _, message := range []string{"hello", string(make([]byte, 40000))} { // the second: several records
-		if _, err := conn.Write([]byte(message)); err != nil {
-			t.Fatal(err)
-		}
-		got := make([]byte, len(message))
-		if _, err := io.ReadFull(conn, got); err != nil || string(got) != message {
-			t.Fatalf("echo of %d bytes: %v", len(message), err)
-		}
+	// The disguise site (Go's TLS, as Caddy's) follows the client's first suite, so the hello decides the cipher (tls.UChrome).
+	for _, noAES := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noAES=%v", noAES), func(t *testing.T) {
+			defer func(old bool) { xtls.NoAES = old }(xtls.NoAES)
+			xtls.NoAES = noAES
+			raw, err := net.Dial("tcp", l.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &Config{Fingerprint: "chrome", ServerName: "www.example.com", PublicKey: key.PublicKey().Bytes(), ShortId: shortID}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			conn, err := UClient(raw, client, ctx, xnet.TCPDestination(xnet.LocalHostIP, 443))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			u := conn.(*UConn)
+			if !u.Verified {
+				t.Fatal("not verified")
+			}
+			state := u.HandshakeState
+			if state.State13.KeyShareKeys != nil || state.Hello != nil || state.ServerHello != nil || state.MasterSecret != nil ||
+				state.State13.TrafficSecret != nil || state.State13.Transcript != nil {
+				t.Fatalf("the handshake's state is kept: keys %v, hello %v, server hello %v", state.State13.KeyShareKeys != nil,
+					state.Hello != nil, state.ServerHello != nil)
+			}
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			for _, message := range []string{"hello", string(make([]byte, 40000))} { // the second: several records
+				if _, err := conn.Write([]byte(message)); err != nil {
+					t.Fatal(err)
+				}
+				got := make([]byte, len(message))
+				if _, err := io.ReadFull(conn, got); err != nil || string(got) != message {
+					t.Fatalf("echo of %d bytes: %v", len(message), err)
+				}
+			}
+			if suite := u.ConnectionState().CipherSuite; noAES && suite != tls.TLS_CHACHA20_POLY1305_SHA256 ||
+				!noAES && protocol.HasAESGCMHardwareSupport && suite != tls.TLS_AES_128_GCM_SHA256 {
+				t.Errorf("cipher suite %x", suite)
+			}
+		})
 	}
 }
 

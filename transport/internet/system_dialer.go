@@ -174,9 +174,9 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 	}
 
 	watch := connectWatchFrom(ctx)
-	watch.begin()
+	began := watch.begin()
 	conn, err := dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
-	watch.end(err)
+	watch.end(began, err)
 	if err == nil {
 		rememberConn(conn) // CloseGoneAddresses
 	}

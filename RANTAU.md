@@ -2,8 +2,10 @@
 
 This is the source of Xray-core [v26.10.31](https://github.com/XTLS/Xray-core/tree/v26.10.31) (commit
 `a4a3dff5b20c2faae567b742c172c7b95e75c083`, Go module version
-`v1.260327.1-0.20261031132019-a4a3dff5b20c`) used by Rantau VPN. Tag `v26.10.31-rantau.16` supplies the
-source built into Android, macOS and Windows 2.2.65 and the releases after them that name it, until a newer tag.
+`v1.260327.1-0.20261031132019-a4a3dff5b20c`) used by Rantau VPN. Tag `v26.10.31-rantau.17` supplies the
+source built into Android, macOS and Windows 2.2.66 and the releases after them that name it, until a newer tag.
+It differs from `.16` only in the changes marked "since `.17`" below.
+`v26.10.31-rantau.16` supplies Android, macOS and Windows 2.2.65 up to the first releases naming `.17`.
 It differs from `.15` only in the changes marked "since `.16`" below.
 `v26.10.31-rantau.15` supplies Android, macOS and Windows 2.2.57 up to 2.2.64.
 It differs from `.14` only in the lighter start, fewer wake-ups and smaller memory described below.
@@ -45,6 +47,21 @@ Nothing is left out: since v26.9.30 Xray no longer uses the GPL-licensed
 [sing](https://github.com/SagerNet/sing) library, so Shadowsocks 2022 and the rest of the original are
 included as they are.
 
+- **A call or a game keeps the server's port** (since `.17`, `common/xudp/xudp.go`, `proxy/tun/handler.go`). A UDP flow from the
+  tunnel is named after itself and the account (`ContextWithFlow`, `GetGlobalID`), so the server hands its socket to the
+  connection that follows a broken one, and two flows of one program no longer ask for the same socket.
+- **Room for a long download makes way for a call** (since `.17`, `proxy/vless/outbound/receive_room*.go`, `common/calls`,
+  `proxy/tun`). While a call or a game goes through the tunnel (small packets both ways, counted by the TUN), a download gets the 4 MB
+  only on a line that loses packets, and one that has them gives them back when the call has to wait. The window is set once for a
+  connection and never while much of the buffer is unread: on Linux 5.15 to 6.1.67 and 6.6.6 the connection could otherwise stand still.
+- **How long a dial took** (since `.17`, `transport/internet/connect_watch.go`). `ConnectWatch.Connected` and `Refused` give an embedder the
+  time of a completed handshake and of a refusal, which Windows holds back for about 2 seconds.
+- **Switches for an embedder** (since `.17`): `xudp.SetFlowNames`, `outbound.SetReceiveRoom` and `outbound.SetPreconnectAhead` turn the above, and the
+  connections dialed ahead of their requests, off or down without a new build.
+- **Whether sites answer** (since `.17`, `proxy/vless/outbound/answer_observer.go`). `outbound.SetAnswerObserver` hears of each connection
+  whether the first of the answer came, or the server ended it before that. A server without internet of its own is noticed by it.
+- **Chrome's hello on a processor without AES instructions** (since `.17`, `transport/internet/tls/chrome_no_aes.go`). `tls.UChrome` offers
+  ChaCha20 first there, as Chrome does, for REALITY and for DNS over HTTPS. All other processors send the hello they always sent.
 - **Steadier connections** (since `.16`). A request takes whichever connection to the server is ready first, its own or
   a reserve one, and a dial that was replaced, or that its request left behind, finishes its handshake instead of
   breaking off; nothing is dialed after a stop (`proxy/vless/outbound/preconnect.go`, `dial_observer.go`).

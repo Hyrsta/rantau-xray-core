@@ -62,7 +62,36 @@ func init() {
 	platform.RegisterEnvReload(reloadEnvSettings)
 }
 
-func GetGlobalID(ctx context.Context) (globalID [8]byte) {
+type flowKey struct{}
+
+// unnamed: flows get no ID of their own (SetFlowNames).
+var unnamed atomic.Bool
+
+// SetFlowNames turns ContextWithFlow off and on (on unless told), for the flows that begin from now on: the embedder's
+// way back without a new build.
+func SetFlowNames(on bool) { unnamed.Store(!on) }
+
+// ContextWithFlow gives a UDP flow an ID of its own for GetGlobalID, instead of the one of its source: for an inbound
+// that opens a connection for every destination of a source (proxy/tun), where all of them would otherwise ask the
+// server for the same socket and take it from each other.
+func ContextWithFlow(ctx context.Context, source, destination net.Destination) context.Context {
+	if unnamed.Load() {
+		return ctx
+	}
+	return context.WithValue(ctx, flowKey{}, source.String()+" "+destination.String())
+}
+
+// GetGlobalID is the name under which the server keeps a UDP flow's socket. The server has one table for everybody, so a
+// flow's name also holds the account the connection is for (owner): an app in which another account signs in must not be
+// given the first one's socket. Two devices differ by the base key, which every process draws for itself.
+func GetGlobalID(ctx context.Context, owner ...byte) (globalID [8]byte) {
+	if flow, ok := ctx.Value(flowKey{}).(string); ok {
+		h := blake3.New(8, ensureBaseKey())
+		h.Write(owner)
+		h.Write([]byte(flow))
+		copy(globalID[:], h.Sum(nil))
+		return
+	}
 	if cone := ctx.Value("cone"); cone == nil || !cone.(bool) { // cone is nil only in some unit tests
 		return
 	}

@@ -7,12 +7,22 @@ import (
 	"runtime"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 // ConnectWatch tells an embedder whether the TCP connections dialed for a context came about at all (Rantau: the
 // engine's health check says "dial" for a server that takes none, which waiting does not change, unlike a slow one or
 // one that does not know the device yet). Put it in the context with ContextWithConnectWatch.
-type ConnectWatch struct{ started, connected, other atomic.Bool }
+type ConnectWatch struct {
+	// Refused, when set, hears of every dial the other side refused and how long that dial took: Windows asks a refusing
+	// server again by itself for about 2 s inside one dial, the other systems say so at the first answer.
+	Refused func(took time.Duration)
+	// Connected, when set, hears of every TCP handshake that completed and how long it took, a round trip to the other
+	// side unless a packet of it was lost.
+	Connected func(took time.Duration)
+
+	started, connected, other atomic.Bool
+}
 
 type connectWatchKey struct{}
 
@@ -32,20 +42,39 @@ func (w *ConnectWatch) NoConnection() bool {
 	return w.started.Load() && !w.connected.Load() && !w.other.Load()
 }
 
-func (w *ConnectWatch) begin() {
+func (w *ConnectWatch) begin() (began time.Time) {
 	if w != nil {
 		w.started.Store(true)
+		began = time.Now()
 	}
+	return began
 }
 
-func (w *ConnectWatch) end(err error) {
+func (w *ConnectWatch) end(began time.Time, err error) {
 	switch {
 	case w == nil:
 	case err == nil:
 		w.connected.Store(true)
+		if w.Connected != nil {
+			w.Connected(time.Since(began))
+		}
 	case !notAnswered(err):
 		w.other.Store(true)
+	case w.Refused != nil && refused(err):
+		w.Refused(time.Since(began))
 	}
+}
+
+// refused: the other side answered that nothing listens there.
+func refused(err error) bool {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return errno == 10061 // WSAECONNREFUSED
+	}
+	return errno == syscall.ECONNREFUSED
 }
 
 // notAnswered: the connection failed for want of the other side, or its dial was ended while it waited. "Network is

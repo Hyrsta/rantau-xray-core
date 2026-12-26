@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+	"time"
 
 	xnet "github.com/xtls/xray-core/common/net"
 )
@@ -35,16 +36,27 @@ func TestConnectWatch(t *testing.T) {
 	if !watch.NoConnection() {
 		t.Fatal("a dial without an answer so far")
 	}
-	if err := dial(ctx); err != nil || watch.NoConnection() {
-		t.Fatal("connected", err)
+	connected := 0
+	watch.Connected = func(took time.Duration) {
+		if connected++; took <= 0 || took > 10*time.Second {
+			t.Error("connected after", took)
+		}
+	}
+	if err := dial(ctx); err != nil || watch.NoConnection() || connected != 1 {
+		t.Fatal("connected", err, connected)
 	}
 	ln.Close()
-	if err := dial(ctx); err == nil || watch.NoConnection() {
-		t.Fatal("one connection was made, whatever came after", err)
+	if err := dial(ctx); err == nil || watch.NoConnection() || connected != 1 {
+		t.Fatal("one connection was made, whatever came after", err, connected)
 	}
-	*watch = ConnectWatch{}
-	if err := dial(ctx); err == nil || !watch.NoConnection() {
-		t.Fatal("refused", err)
+	heard := 0
+	*watch = ConnectWatch{Refused: func(took time.Duration) {
+		if heard++; took <= 0 || took > 10*time.Second {
+			t.Error("refused after", took)
+		}
+	}}
+	if err := dial(ctx); err == nil || !watch.NoConnection() || heard != 1 {
+		t.Fatal("refused", err, heard)
 	}
 	if err := dial(context.Background()); err == nil { // no watch: nothing to tell
 		t.Fatal("connected to a closed port")
@@ -61,17 +73,19 @@ func TestConnectWatch(t *testing.T) {
 		{os.ErrDeadlineExceeded, true}, {context.Canceled, true}, {fmt.Errorf("dial: %w", context.DeadlineExceeded), true},
 		{syscall.EPERM, false}, {syscall.EADDRNOTAVAIL, false}, {errors.New("failed to apply external controller"), false},
 	} {
-		*watch = ConnectWatch{}
-		watch.begin()
-		watch.end(&net.OpError{Op: "dial", Err: c.err})
+		heard := false
+		*watch = ConnectWatch{Refused: func(time.Duration) { heard = true }}
+		watch.end(watch.begin(), &net.OpError{Op: "dial", Err: c.err})
 		if watch.NoConnection() != c.want {
 			t.Errorf("%v: %v", c.err, !c.want)
+		}
+		if heard != (c.err == refused) { // a dial without an answer may have met a slow server
+			t.Errorf("%v: refused %v", c.err, heard)
 		}
 	}
 	// One try without a network, the next without an answer: not the server's failure either.
 	*watch = ConnectWatch{}
-	watch.begin()
-	watch.end(&net.OpError{Op: "dial", Err: unreachable})
+	watch.end(watch.begin(), &net.OpError{Op: "dial", Err: unreachable})
 	watch.begin()
 	if watch.NoConnection() {
 		t.Error("a device that had no network a moment ago")

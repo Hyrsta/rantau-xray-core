@@ -297,8 +297,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		request.Port = net.Port(666)
 	}
 
+	answer := watchAnswer(ctx, target) // whether the site answers (Rantau, answer_observer.go)
 	postRequest := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
+		defer answer.programLeft()
 
 		bufferWriter := buf.NewBufferedWriter(buf.NewWriter(conn))
 		if err := encoding.EncodeRequestHeader(bufferWriter, request, requestAddons); err != nil {
@@ -308,7 +310,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		// default: serverWriter := bufferWriter
 		serverWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, true, ctx, conn, ob)
 		if request.Command == protocol.RequestCommandMux && request.Port == 666 {
-			serverWriter = xudp.NewPacketWriter(serverWriter, target, xudp.GetGlobalID(ctx))
+			serverWriter = xudp.NewPacketWriter(serverWriter, target, xudp.GetGlobalID(ctx, account.ID.Bytes()...))
 		}
 		timeoutReader, ok := clientReader.(buf.TimeoutReader)
 		if ok {
@@ -361,6 +363,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
 
 		responseAddons, err := encoding.DecodeResponseHeader(conn, request)
+		answer.header(err)
 		if err != nil {
 			return errors.New("failed to decode response header").Base(err)
 		}
@@ -378,7 +381,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 		}
 
-		downWriter := &roomWriter{Writer: clientWriter, conn: conn, left: roomAfter}
+		downWriter := newRoomWriter(clientWriter, conn)
 		defer downWriter.done()
 		if requestAddons.Flow == vless.XRV {
 			err = encoding.XtlsRead(serverReader, downWriter, timer, conn, trafficState, false, ctx)
