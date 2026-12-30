@@ -77,6 +77,9 @@ func refused(err error) bool {
 	return errno == syscall.ECONNREFUSED
 }
 
+// NotAnswered is notAnswered for an outbound that has another address to try.
+func NotAnswered(err error) bool { return notAnswered(err) }
+
 // notAnswered: the connection failed for want of the other side, or its dial was ended while it waited. "Network is
 // unreachable" and "no route to host" are the device's own: it has no network yet, or no way out of it.
 func notAnswered(err error) bool {

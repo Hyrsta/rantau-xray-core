@@ -110,6 +110,7 @@ type Handler struct {
 
 	home         func(net.IP) bool // WithMainlandSites
 	homeResolver dns.Client
+	silent       silentHomes // home addresses that did not answer (silent_home.go)
 }
 
 func buildFinalRule(config *FinalRuleConfig) (*FinalRule, error) {
@@ -359,6 +360,12 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 				blockedRule = rule
 				return nil
 			}
+		}
+
+		if _, ok := siteAtHome(ctx, h.home, h.homeResolver, ob, destination); ok && len(h.finalRules) == 0 && defaultRule == nil {
+			var err error
+			conn, destination, err = h.dialHome(ctx, dialer.Dial, ob, destination)
+			return err
 		}
 
 		rawConn, err := dialer.Dial(ctx, destination)

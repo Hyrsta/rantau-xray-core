@@ -2,8 +2,10 @@
 
 This is the source of Xray-core [v26.10.31](https://github.com/XTLS/Xray-core/tree/v26.10.31) (commit
 `a4a3dff5b20c2faae567b742c172c7b95e75c083`, Go module version
-`v1.260327.1-0.20261031132019-a4a3dff5b20c`) used by Rantau VPN. Tag `v26.10.31-rantau.17` supplies the
-source built into Android, macOS and Windows 2.2.66 and the releases after them that name it, until a newer tag.
+`v1.260327.1-0.20261031132019-a4a3dff5b20c`) used by Rantau VPN. Tag `v26.10.31-rantau.18` supplies the
+source built into Android, macOS and Windows 2.2.70 and the releases after them that name it, until a newer tag.
+It differs from `.17` only in the changes marked "since `.18`" below.
+`v26.10.31-rantau.17` supplies Android, macOS and Windows 2.2.66 up to the first releases naming `.18`.
 It differs from `.16` only in the changes marked "since `.17`" below.
 `v26.10.31-rantau.16` supplies Android, macOS and Windows 2.2.65 up to the first releases naming `.17`.
 It differs from `.15` only in the changes marked "since `.16`" below.
@@ -47,6 +49,10 @@ Nothing is left out: since v26.9.30 Xray no longer uses the GPL-licensed
 [sing](https://github.com/SagerNet/sing) library, so Shadowsocks 2022 and the rest of the original are
 included as they are.
 
+- **A home address that does not answer** (since `.18`, `proxy/freedom/silent_home.go`, `transport/internet/connect_watch.go`). With
+  `WithMainlandSites`, a TCP connection with a sniffed name to a home address that is refused, or silent for 1 second, is also dialed at the
+  first home address the instance's resolver gives for the name, and the first to connect is used. DNS abroad can give a site's front for
+  visitors abroad, at an address that is itself at home and takes no connection from there.
 - **A call or a game keeps the server's port** (since `.17`, `common/xudp/xudp.go`, `proxy/tun/handler.go`). A UDP flow from the
   tunnel is named after itself and the account (`ContextWithFlow`, `GetGlobalID`), so the server hands its socket to the
   connection that follows a broken one, and two flows of one program no longer ask for the same socket.

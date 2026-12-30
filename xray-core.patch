@@ -4024,32 +4024,46 @@
  		return h, nil
  	}))
  
-@@ -98,6 +107,9 @@
+@@ -98,6 +107,10 @@
  	finalRules      []*FinalRule
  	resolveStrategy internet.DomainStrategy
  	usesDialerProxy bool
 +
 +	home         func(net.IP) bool // WithMainlandSites
 +	homeResolver dns.Client
++	silent       silentHomes // home addresses that did not answer (silent_home.go)
  }
  
  func buildFinalRule(config *FinalRuleConfig) (*FinalRule, error) {
-@@ -289,6 +301,14 @@
+@@ -287,6 +300,14 @@
+ 			destination.Port = net.Port(server.Port)
+ 			UDPOverride.Port = destination.Port
  		}
- 	}
- 
++	}
++
 +	// appTarget is where the app sent a UDP flow that homeTarget moved: its datagrams for that address go
 +	// to the home address, and the home address's replies are given back as from appTarget.
 +	appTarget := destination
 +	destination = homeTarget(ctx, h.home, h.homeResolver, ob, destination)
 +	if destination.Network != net.Network_UDP || destination.Address == appTarget.Address {
 +		appTarget = destination
-+	}
-+
- 	input := link.Reader
- 	output := link.Writer
+ 	}
  
-@@ -390,7 +410,9 @@
+ 	input := link.Reader
+@@ -341,6 +362,12 @@
+ 			}
+ 		}
+ 
++		if _, ok := siteAtHome(ctx, h.home, h.homeResolver, ob, destination); ok && len(h.finalRules) == 0 && defaultRule == nil {
++			var err error
++			conn, destination, err = h.dialHome(ctx, dialer.Dial, ob, destination)
++			return err
++		}
++
+ 		rawConn, err := dialer.Dial(ctx, destination)
+ 		if err != nil {
+ 			return err
+@@ -390,7 +417,9 @@
  		if newCancel != nil {
  			newCancel()
  		}
@@ -4060,7 +4074,7 @@
  
  	requestDone := func() error {
  		defer timer.SetTimeout(plcy.Timeouts.DownlinkOnly)
-@@ -409,6 +431,9 @@
+@@ -409,6 +438,9 @@
  			}
  		} else {
  			writer = NewPacketWriter(conn, h, defaultRule, UDPOverride, destination, outGateway)
@@ -4070,7 +4084,7 @@
  			if h.config.Noises != nil {
  				errors.LogDebug(ctx, "NOISE", h.config.Noises)
  				writer = &NoisePacketWriter{
-@@ -443,7 +468,9 @@
+@@ -443,7 +475,9 @@
  		if destination.Network == net.Network_TCP {
  			reader = buf.NewReader(conn)
  		} else {
@@ -4189,7 +4203,7 @@
 +func (c *collect) String() string { return string(c.data) }
 --- /dev/null
 +++ b/proxy/freedom/mainland_sites.go
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,109 @@
 +package freedom
 +
 +import (
@@ -4215,9 +4229,11 @@
 +// 2026-11-23; over HTTP/3 0.7 to 2.4 s instead of 0.02 to 0.4 s). A QUIC flow's replies from the home
 +// address are given back as from the address the app sent to, so its connection stays the same to it.
 +//
-+// Everything else is dialed as before: other UDP, IPv6, local and reserved addresses, addresses for which
-+// home is true, connections without a sniffed name, and names whose answer has no home address or fails.
-+// Other users of this Xray copy keep normal behavior unless they opt in.
++// A TCP connection to an address for which home is true keeps it, unless it does not answer (silent_home.go).
++//
++// Everything else is dialed as before: other UDP, IPv6, local and reserved addresses, connections without a
++// sniffed name, and names whose answer has no home address or fails. Other users of this Xray copy keep
++// normal behavior unless they opt in.
 +func WithMainlandSites(ctx context.Context, home func(net.IP) bool) context.Context {
 +	return context.WithValue(ctx, mainlandSitesKey{}, home)
 +}
@@ -4244,6 +4260,18 @@
 +	net.Network_UDP: {"quic": true},
 +}
 +
++// sniffedName is the site's name as read from the connection's or flow's own first bytes.
++func sniffedName(ctx context.Context, ob *session.Outbound, network net.Network) (string, bool) {
++	name := ob.RouteTarget.Address
++	if name == nil || !name.Family().IsDomain() {
++		return "", false
++	}
++	if content := session.ContentFromContext(ctx); content == nil || !nameProtocols[network][content.Protocol] {
++		return "", false
++	}
++	return name.Domain(), true
++}
++
 +// homeTarget is the destination to dial: the target, or the same port at the name's home address (see
 +// WithMainlandSites).
 +func homeTarget(ctx context.Context, home func(net.IP) bool, resolver dns.Client, ob *session.Outbound, target net.Destination) net.Destination {
@@ -4253,20 +4281,17 @@
 +	if ip := target.Address.IP().To4(); ip == nil || !public(ip) || home(ip) {
 +		return target
 +	}
-+	name := ob.RouteTarget.Address
-+	if name == nil || !name.Family().IsDomain() {
++	name, ok := sniffedName(ctx, ob, target.Network)
++	if !ok {
 +		return target
 +	}
-+	if content := session.ContentFromContext(ctx); content == nil || !nameProtocols[target.Network][content.Protocol] {
-+		return target
-+	}
-+	ips, _, err := resolver.LookupIP(name.Domain(), dns.IPOption{IPv4Enable: true})
++	ips, _, err := resolver.LookupIP(name, dns.IPOption{IPv4Enable: true})
 +	if err != nil {
 +		return target
 +	}
 +	for _, ip := range ips {
 +		if ip4 := ip.To4(); ip4 != nil && public(ip4) && home(ip4) {
-+			errors.LogInfo(ctx, "connecting ", name.Domain(), " at home ", ip4, " instead of ", target.Address)
++			errors.LogInfo(ctx, "connecting ", name, " at home ", ip4, " instead of ", target.Address)
 +			return net.Destination{Network: target.Network, Address: net.IPAddress(ip4), Port: target.Port}
 +		}
 +	}
@@ -4500,6 +4525,579 @@
 +	}
 +	if string(mb[0].Bytes()) != "reply" {
 +		t.Fatalf("reply %q", mb[0].Bytes())
++	}
++}
+--- /dev/null
++++ b/proxy/freedom/silent_home.go
+@@ -0,0 +1,224 @@
++package freedom
++
++import (
++	"context"
++	"net/netip"
++	"sync"
++	"time"
++
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/features/dns"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// A site's address at home that does not answer (WithMainlandSites, 2026-12-30). A site can keep a front for
++// visitors abroad at an address that is itself at home: DNS abroad gives cx.cnki.net as 115.31.65.33, in Beijing,
++// which takes no connection from inside China, while DNS at home gives 121.194.4.230, which does. homeTarget leaves
++// such an address alone, because it is home, so a browser with its own DNS over HTTPS never opened the page.
++//
++// So a TCP connection with a sniffed name to a home address is dialed as before, and only when nothing has come of it
++// after silentAfter, or the other side refused it, the instance's resolver is asked for the name and the first home address of its
++// answer is dialed beside it. The first to connect is used. An answer that holds the app's address gives no second
++// address: the app has the address it would have been given anyway. An address that lost this way is passed over for
++// silentHold, so a page's other connections do not each wait. A dial that failed for the device's own reason (no
++// network) fails as before, without a lookup, so an app still hears at once that it is offline. Nothing is logged
++// above info or reported.
++const (
++	silentAfter = time.Second
++	silentHold  = 10 * time.Minute
++	silentMax   = 256
++	// What the second address still gets once the app's own has given up, however long its lookup takes.
++	silentLast = 3 * time.Second
++)
++
++type dialFunc func(context.Context, net.Destination) (stat.Connection, error)
++
++var errNoOtherHome = errors.New("no other home address")
++
++// otherHome is the destination to try beside target, a site's home address: the same port at the first home address
++// the resolver gives for the site's name. None for anything but a TCP connection with a sniffed name to a public home
++// address, and none when the answer holds target's own address.
++func otherHome(ctx context.Context, home func(net.IP) bool, resolver dns.Client, ob *session.Outbound, target net.Destination) (net.Destination, bool) {
++	name, ok := siteAtHome(ctx, home, resolver, ob, target)
++	if !ok {
++		return net.Destination{}, false
++	}
++	ips, _, err := resolver.LookupIP(name, dns.IPOption{IPv4Enable: true})
++	if err != nil {
++		return net.Destination{}, false
++	}
++	var other net.IP
++	for _, ip := range ips {
++		ip4 := ip.To4()
++		if ip4 == nil || !public(ip4) || !home(ip4) {
++			continue
++		}
++		if ip4.Equal(target.Address.IP()) {
++			return net.Destination{}, false
++		}
++		if other == nil {
++			other = ip4
++		}
++	}
++	if other == nil {
++		return net.Destination{}, false
++	}
++	return net.Destination{Network: target.Network, Address: net.IPAddress(other), Port: target.Port}, true
++}
++
++// siteAtHome is the sniffed name of a TCP connection to a public home address, without a lookup.
++func siteAtHome(ctx context.Context, home func(net.IP) bool, resolver dns.Client, ob *session.Outbound, target net.Destination) (string, bool) {
++	if home == nil || resolver == nil || target.Network != net.Network_TCP || target.Address == nil || !target.Address.Family().IsIPv4() {
++		return "", false
++	}
++	if ip := target.Address.IP().To4(); ip == nil || !public(ip) || !home(ip) {
++		return "", false
++	}
++	return sniffedName(ctx, ob, target.Network)
++}
++
++type dialed struct {
++	conn stat.Connection
++	dest net.Destination
++	err  error
++}
++
++// dialBeside dials target, and what other gives as well once target did not answer or has been silent for after. It returns
++// the first connection and where it went; target's error when neither came about. The dial that lost is ended, and a
++// connection it still made is closed.
++func dialBeside(ctx context.Context, dial dialFunc, target net.Destination, other func() (net.Destination, bool), after time.Duration) (stat.Connection, net.Destination, error) {
++	targetCtx, endTarget := context.WithCancel(ctx)
++	defer endTarget()
++	otherCtx, endOther := context.WithCancel(ctx)
++	defer endOther()
++
++	result := make(chan dialed, 1)
++	dialOther := func() {
++		dest, ok := other()
++		if !ok || otherCtx.Err() != nil {
++			result <- dialed{err: errNoOtherHome}
++			return
++		}
++		conn, err := dial(otherCtx, dest)
++		result <- dialed{conn: conn, dest: dest, err: err}
++		if err == nil {
++			endTarget()
++		}
++	}
++	timer := time.AfterFunc(after, dialOther)
++
++	conn, err := dial(targetCtx, target)
++	if err == nil {
++		if !timer.Stop() { // the other dial has begun
++			go closeLate(result)
++		}
++		return conn, target, nil
++	}
++	if timer.Stop() { // target failed before its time was up
++		if ctx.Err() != nil || !internet.NotAnswered(err) { // the app gave up, or no network, say: another address would not help
++			return nil, target, err
++		}
++		go dialOther()
++	}
++	last := time.NewTimer(silentLast)
++	defer last.Stop()
++	select {
++	case r := <-result:
++		if r.err == nil {
++			return r.conn, r.dest, nil
++		}
++	case <-ctx.Done():
++		go closeLate(result)
++	case <-last.C:
++		go closeLate(result)
++	}
++	return nil, target, err
++}
++
++// closeLate closes a connection that came about after its dial had lost.
++func closeLate(result <-chan dialed) {
++	if r := <-result; r.err == nil {
++		r.conn.Close()
++	}
++}
++
++// silentHomes remembers home addresses that another address of the same site was faster than, for silentHold. Only in
++// memory.
++type silentHomes struct {
++	mu    sync.Mutex
++	until map[netip.Addr]time.Time
++}
++
++func (s *silentHomes) mark(address net.Address, now time.Time) {
++	addr, ok := netip.AddrFromSlice(address.IP())
++	if !ok {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.until == nil {
++		s.until = map[netip.Addr]time.Time{}
++	}
++	if len(s.until) >= silentMax {
++		for a, t := range s.until {
++			if !now.Before(t) {
++				delete(s.until, a)
++			}
++		}
++		if len(s.until) >= silentMax {
++			return
++		}
++	}
++	s.until[addr.Unmap()] = now.Add(silentHold)
++}
++
++func (s *silentHomes) marked(address net.Address, now time.Time) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if len(s.until) == 0 {
++		return false
++	}
++	addr, ok := netip.AddrFromSlice(address.IP())
++	if !ok {
++		return false
++	}
++	t, ok := s.until[addr.Unmap()]
++	if ok && !now.Before(t) {
++		delete(s.until, addr.Unmap())
++		return false
++	}
++	return ok
++}
++
++func (s *silentHomes) forget(address net.Address) {
++	if addr, ok := netip.AddrFromSlice(address.IP()); ok {
++		s.mu.Lock()
++		delete(s.until, addr.Unmap())
++		s.mu.Unlock()
++	}
++}
++
++// dialHome dials destination, a site's home address, with the site's other home address as its spare (see above), and
++// returns where the connection went.
++func (h *Handler) dialHome(ctx context.Context, dial dialFunc, ob *session.Outbound, destination net.Destination) (stat.Connection, net.Destination, error) {
++	other := func() (net.Destination, bool) { return otherHome(ctx, h.home, h.homeResolver, ob, destination) }
++	if h.silent.marked(destination.Address, time.Now()) {
++		if dest, ok := other(); ok {
++			conn, err := dial(ctx, dest)
++			if err == nil {
++				return conn, dest, nil
++			}
++			h.silent.forget(destination.Address) // the next try dials both
++			return nil, destination, err
++		}
++	}
++	conn, went, err := dialBeside(ctx, dial, destination, other, silentAfter)
++	if err == nil && went != destination {
++		h.silent.mark(destination.Address, time.Now())
++		errors.LogInfo(ctx, "connecting at home ", went.Address, " instead of ", destination.Address, ", which did not answer")
++	}
++	return conn, went, err
++}
+--- /dev/null
++++ b/proxy/freedom/silent_home_test.go
+@@ -0,0 +1,343 @@
++package freedom
++
++import (
++	"context"
++	"errors"
++	"io"
++	gonet "net"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	xerrors "github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/features/policy"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/internet/stat"
++	"github.com/xtls/xray-core/transport/pipe"
++)
++
++var (
++	deadHome = net.TCPDestination(net.ParseAddress("101.9.9.9"), 443)
++	goodHome = net.TCPDestination(net.ParseAddress("101.1.2.3"), 443)
++)
++
++func TestOtherHome(t *testing.T) {
++	ip := net.ParseIP
++	cases := []struct {
++		name     string
++		protocol string
++		site     string
++		target   net.Destination
++		resolver *fakeResolver
++		want     string
++		asks     bool
++	}{
++		{"another home address", "tls", "cx.cnki.net", deadHome, &fakeResolver{ips: []net.IP{ip("101.1.2.3"), ip("101.1.2.4")}}, "101.1.2.3", true},
++		{"plain HTTP", "http1", "cx.cnki.net", deadHome, &fakeResolver{ips: []net.IP{ip("101.1.2.3")}}, "101.1.2.3", true},
++		{"foreign and local answers passed over", "tls", "cx.cnki.net", deadHome, &fakeResolver{ips: []net.IP{ip("43.1.1.1"), ip("10.0.0.1"), ip("101.1.2.3")}}, "101.1.2.3", true},
++		{"the app's address is the answer", "tls", "cx.cnki.net", deadHome, &fakeResolver{ips: []net.IP{ip("101.9.9.9")}}, "", true},
++		{"the app's address is in the answer", "tls", "cx.cnki.net", deadHome, &fakeResolver{ips: []net.IP{ip("101.1.2.3"), ip("101.9.9.9")}}, "", true},
++		{"answer abroad", "tls", "cx.cnki.net", deadHome, &fakeResolver{ips: []net.IP{ip("43.1.1.1")}}, "", true},
++		{"empty answer", "tls", "cx.cnki.net", deadHome, &fakeResolver{}, "", true},
++		{"lookup failed", "tls", "cx.cnki.net", deadHome, &fakeResolver{ips: []net.IP{ip("101.1.2.3")}, err: errors.New("timeout")}, "", true},
++		{"address abroad", "tls", "cx.cnki.net", net.TCPDestination(net.ParseAddress("43.1.1.1"), 443), &fakeResolver{ips: []net.IP{ip("101.1.2.3")}}, "", false},
++		{"no name", "tls", "", deadHome, &fakeResolver{ips: []net.IP{ip("101.1.2.3")}}, "", false},
++		{"other protocol", "bittorrent", "cx.cnki.net", deadHome, &fakeResolver{ips: []net.IP{ip("101.1.2.3")}}, "", false},
++		{"HTTP/3", "quic", "cx.cnki.net", net.UDPDestination(net.ParseAddress("101.9.9.9"), 443), &fakeResolver{ips: []net.IP{ip("101.1.2.3")}}, "", false},
++		{"IPv6", "tls", "cx.cnki.net", net.TCPDestination(net.ParseAddress("2402:4e00::1"), 443), &fakeResolver{ips: []net.IP{ip("101.1.2.3")}}, "", false},
++		{"domain", "tls", "cx.cnki.net", net.TCPDestination(net.DomainAddress("cx.cnki.net"), 443), &fakeResolver{ips: []net.IP{ip("101.1.2.3")}}, "", false},
++	}
++	for _, c := range cases {
++		ctx, ob := sniffed(c.protocol, c.site, c.target)
++		got, ok := otherHome(ctx, testHome, c.resolver, ob, c.target)
++		if ok != (c.want != "") || ok && got != net.TCPDestination(net.ParseAddress(c.want), 443) {
++			t.Errorf("%s: got %v %v, want %q", c.name, got, ok, c.want)
++		}
++		if asked := c.resolver.lookups > 0; asked != c.asks {
++			t.Errorf("%s: looked up %d times, want lookup %v", c.name, c.resolver.lookups, c.asks)
++		}
++	}
++	ctx, ob := sniffed("tls", "cx.cnki.net", deadHome)
++	if _, ok := otherHome(ctx, nil, &fakeResolver{ips: []net.IP{ip("101.1.2.3")}}, ob, deadHome); ok {
++		t.Error("an instance that did not opt in gets a second address")
++	}
++}
++
++// closeConn tells when it was closed.
++type closeConn struct {
++	gonet.Conn
++	closed atomic.Bool
++}
++
++func (c *closeConn) Close() error { c.closed.Store(true); return nil }
++
++// scripted answers each address in its own way and keeps the order of the dials.
++type scripted struct {
++	mu     sync.Mutex
++	dials  []net.Destination
++	answer map[net.Address]func(context.Context) (stat.Connection, error)
++}
++
++func (s *scripted) dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
++	s.mu.Lock()
++	s.dials = append(s.dials, dest)
++	s.mu.Unlock()
++	return s.answer[dest.Address](ctx)
++}
++
++func (s *scripted) dialed() []net.Destination {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return append([]net.Destination(nil), s.dials...)
++}
++
++func connects(c stat.Connection, after time.Duration) func(context.Context) (stat.Connection, error) {
++	return func(ctx context.Context) (stat.Connection, error) {
++		select {
++		case <-time.After(after):
++			return c, nil
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++}
++
++func silentAddress(ctx context.Context) (stat.Connection, error) { <-ctx.Done(); return nil, ctx.Err() }
++
++func fails(err error) func(context.Context) (stat.Connection, error) {
++	return func(context.Context) (stat.Connection, error) { return nil, err }
++}
++
++func TestDialBeside(t *testing.T) {
++	refused, unreachable := error(syscall.ECONNREFUSED), error(syscall.ENETUNREACH)
++	first, second := &closeConn{}, &closeConn{}
++	give := func() (net.Destination, bool) { return goodHome, true }
++	none := func() (net.Destination, bool) { return net.Destination{}, false }
++	cases := []struct {
++		name   string
++		target func(context.Context) (stat.Connection, error)
++		good   func(context.Context) (stat.Connection, error)
++		other  func() (net.Destination, bool)
++		want   stat.Connection
++		went   net.Destination
++		err    error
++		dials  int
++	}{
++		{"answers at once: nothing else is dialed", connects(first, 0), connects(second, 0), give, first, deadHome, nil, 1},
++		{"silent: the other address", silentAddress, connects(second, 0), give, second, goodHome, nil, 2},
++		{"refused: the other address at once", fails(refused), connects(second, 0), give, second, goodHome, nil, 2},
++		{"slow but first", connects(first, 80*time.Millisecond), connects(second, 5*time.Second), give, first, deadHome, nil, 2},
++		{"refused, no other address", fails(refused), nil, none, nil, deadHome, refused, 1},
++		{"slow, no other address", connects(first, 80*time.Millisecond), nil, none, first, deadHome, nil, 1},
++		{"no network: nothing else is dialed", fails(unreachable), connects(second, 0), give, nil, deadHome, unreachable, 1},
++		{"no network, as the dialer says it", fails(xerrors.New("failed to dial to dest").Base(unreachable)), connects(second, 0), give, nil, deadHome, unreachable, 1},
++		{"both fail: the app's address's error", fails(refused), fails(unreachable), give, nil, deadHome, refused, 2},
++	}
++	for _, c := range cases {
++		s := &scripted{answer: map[net.Address]func(context.Context) (stat.Connection, error){deadHome.Address: c.target, goodHome.Address: c.good}}
++		began := time.Now()
++		conn, went, err := dialBeside(context.Background(), s.dial, deadHome, c.other, 30*time.Millisecond)
++		if conn != c.want || went != c.went || !errors.Is(err, c.err) || (err == nil) != (c.err == nil) {
++			t.Errorf("%s: got %v at %v, %v", c.name, conn, went, err)
++		}
++		if n := len(s.dialed()); n != c.dials {
++			t.Errorf("%s: %d dials, want %d", c.name, n, c.dials)
++		}
++		if took := time.Since(began); took > 2*time.Second {
++			t.Errorf("%s: took %v", c.name, took)
++		}
++	}
++	if first.closed.Load() || second.closed.Load() {
++		t.Error("a connection in use was closed")
++	}
++}
++
++// The app's address and the other one connect at nearly the same time: the one not used is closed.
++func TestDialBesideClosesTheLateConnection(t *testing.T) {
++	first, second := &closeConn{}, &closeConn{}
++	s := &scripted{answer: map[net.Address]func(context.Context) (stat.Connection, error){
++		deadHome.Address: connects(first, 60*time.Millisecond),
++		// Connects although its dial was ended, as one can that was just done.
++		goodHome.Address: func(context.Context) (stat.Connection, error) { time.Sleep(100 * time.Millisecond); return second, nil },
++	}}
++	conn, _, err := dialBeside(context.Background(), s.dial, deadHome, func() (net.Destination, bool) { return goodHome, true }, 20*time.Millisecond)
++	if err != nil || conn != first {
++		t.Fatalf("got %v, %v", conn, err)
++	}
++	for end := time.Now().Add(2 * time.Second); !second.closed.Load(); time.Sleep(5 * time.Millisecond) {
++		if time.Now().After(end) {
++			t.Fatal("the late connection stayed open")
++		}
++	}
++	if first.closed.Load() {
++		t.Fatal("the connection in use was closed")
++	}
++}
++
++// Without internet the lookup can take long, and an app must still hear soon that it is offline: no lookup when the
++// device has no network, and never more than silentLast on top of the app's own address.
++func TestDialBesideDoesNotWaitForASlowLookup(t *testing.T) {
++	release := make(chan struct{})
++	defer close(release)
++	slow := func() (net.Destination, bool) { <-release; return net.Destination{}, false }
++	for _, c := range []struct {
++		err   error
++		limit time.Duration
++	}{{syscall.ENETUNREACH, 500 * time.Millisecond}, {syscall.EHOSTUNREACH, 500 * time.Millisecond}, {syscall.ECONNREFUSED, silentLast + time.Second}} {
++		s := &scripted{answer: map[net.Address]func(context.Context) (stat.Connection, error){deadHome.Address: fails(c.err)}}
++		began := time.Now()
++		if _, _, err := dialBeside(context.Background(), s.dial, deadHome, slow, 20*time.Millisecond); !errors.Is(err, c.err) {
++			t.Errorf("%v: got %v", c.err, err)
++		}
++		if took := time.Since(began); took > c.limit {
++			t.Errorf("%v: took %v, want under %v", c.err, took, c.limit)
++		}
++	}
++}
++
++// The app goes away while both are dialed: both dials end.
++func TestDialBesideEndsWithTheApp(t *testing.T) {
++	s := &scripted{answer: map[net.Address]func(context.Context) (stat.Connection, error){deadHome.Address: silentAddress, goodHome.Address: silentAddress}}
++	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
++	defer cancel()
++	done := make(chan error, 1)
++	go func() {
++		_, _, err := dialBeside(ctx, s.dial, deadHome, func() (net.Destination, bool) { return goodHome, true }, 10*time.Millisecond)
++		done <- err
++	}()
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("connected")
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("still dialing after the app went away")
++	}
++}
++
++func TestDialHomeRemembersASilentAddress(t *testing.T) {
++	conn := &closeConn{}
++	s := &scripted{answer: map[net.Address]func(context.Context) (stat.Connection, error){deadHome.Address: fails(syscall.ECONNREFUSED), goodHome.Address: connects(conn, 0)}}
++	h := &Handler{home: testHome, homeResolver: &fakeResolver{ips: []net.IP{net.ParseIP("101.1.2.3")}}}
++	ctx, ob := sniffed("tls", "cx.cnki.net", deadHome)
++	for i, want := range [][]net.Destination{{deadHome, goodHome}, {deadHome, goodHome, goodHome}} { // the second goes straight there
++		if got, went, err := h.dialHome(ctx, s.dial, ob, deadHome); err != nil || got != stat.Connection(conn) || went != goodHome {
++			t.Fatalf("dial %d: %v at %v, %v", i, got, went, err)
++		}
++		if got := s.dialed(); len(got) != len(want) || got[len(got)-1] != goodHome {
++			t.Fatalf("dial %d: dialed %v, want %v", i, got, want)
++		}
++	}
++	// The other address stops answering: the app's own is tried again.
++	s.answer[goodHome.Address], s.answer[deadHome.Address] = fails(errors.New("refused")), connects(conn, 0)
++	if _, _, err := h.dialHome(ctx, s.dial, ob, deadHome); err == nil {
++		t.Fatal("connected to an address that refuses")
++	}
++	if _, went, err := h.dialHome(ctx, s.dial, ob, deadHome); err != nil || went != deadHome {
++		t.Fatalf("after the other address failed: %v, %v", went, err)
++	}
++}
++
++func TestSilentHomesHoldAndLimit(t *testing.T) {
++	var s silentHomes
++	now := time.Now()
++	if s.marked(deadHome.Address, now) {
++		t.Fatal("marked from the start")
++	}
++	s.mark(deadHome.Address, now)
++	if !s.marked(deadHome.Address, now.Add(silentHold-time.Second)) || s.marked(goodHome.Address, now) {
++		t.Fatal("not held, or another address held")
++	}
++	if s.marked(deadHome.Address, now.Add(silentHold)) || len(s.until) != 0 {
++		t.Fatal("held for too long")
++	}
++	for i := range silentMax + 50 {
++		s.mark(net.IPAddress([]byte{101, 2, byte(i >> 8), byte(i)}), now)
++	}
++	if len(s.until) != silentMax {
++		t.Fatalf("%d addresses kept, want at most %d", len(s.until), silentMax)
++	}
++	s.mark(deadHome.Address, now.Add(silentHold)) // the old ones make room
++	if len(s.until) != 1 {
++		t.Fatalf("%d addresses kept after their time", len(s.until))
++	}
++}
++
++// homeDialer is the outbound's dialer: the dead address never answers, the good one is a local server.
++type homeDialer struct {
++	server string
++	mu     sync.Mutex
++	dials  []net.Destination
++}
++
++func (d *homeDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
++	d.mu.Lock()
++	d.dials = append(d.dials, dest)
++	d.mu.Unlock()
++	if dest == deadHome {
++		<-ctx.Done()
++		return nil, ctx.Err()
++	}
++	return (&gonet.Dialer{}).DialContext(ctx, "tcp", d.server)
++}
++func (*homeDialer) DestIpAddress() net.IP                                 { return nil }
++func (*homeDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
++
++type defaultPolicy struct{ policy.DefaultManager }
++
++// The whole outbound: what the app sent to the dead address reaches the site at its other address, and the answer
++// comes back.
++func TestProcessReachesASiteWhoseHomeAddressIsSilent(t *testing.T) {
++	server, err := gonet.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer server.Close()
++	go func() {
++		for {
++			c, err := server.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer c.Close()
++				b := make([]byte, 5)
++				if _, err := io.ReadFull(c, b); err == nil {
++					_, _ = c.Write(append([]byte("got "), b...))
++				}
++			}()
++		}
++	}()
++	h := &Handler{home: testHome, homeResolver: &fakeResolver{ips: []net.IP{net.ParseIP("101.1.2.3")}}}
++	if err := h.Init(&Config{}, defaultPolicy{}); err != nil {
++		t.Fatal(err)
++	}
++	dialer := &homeDialer{server: server.Addr().String()}
++	for i, limit := range []time.Duration{silentAfter + 2*time.Second, silentAfter / 2} { // the second does not wait
++		ctx, ob := sniffed("tls", "cx.cnki.net", deadHome)
++		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
++		upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
++		downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
++		_ = upWriter.WriteMultiBuffer(buf.MergeBytes(nil, []byte("hello")))
++		_ = upWriter.Close()
++		began := time.Now()
++		if err := h.Process(ctx, &transport.Link{Reader: upReader, Writer: downWriter}, dialer); err != nil {
++			t.Fatalf("connection %d: %v", i, err)
++		}
++		mb, err := downReader.ReadMultiBuffer()
++		if err != nil || mb.String() != "got hello" {
++			t.Fatalf("connection %d: %q, %v", i, mb.String(), err)
++		}
++		if took := time.Since(began); took > limit {
++			t.Errorf("connection %d took %v, want under %v", i, took, limit)
++		}
++	}
++	if len(dialer.dials) != 3 {
++		t.Errorf("dialed %v, want the dead address once and the other twice", dialer.dials)
 +	}
 +}
 --- /dev/null
@@ -11479,7 +12077,7 @@
 +}
 --- /dev/null
 +++ b/transport/internet/connect_watch.go
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,109 @@
 +package internet
 +
 +import (
@@ -11558,6 +12156,9 @@
 +	}
 +	return errno == syscall.ECONNREFUSED
 +}
++
++// NotAnswered is notAnswered for an outbound that has another address to try.
++func NotAnswered(err error) bool { return notAnswered(err) }
 +
 +// notAnswered: the connection failed for want of the other side, or its dial was ended while it waited. "Network is
 +// unreachable" and "no route to host" are the device's own: it has no network yet, or no way out of it.

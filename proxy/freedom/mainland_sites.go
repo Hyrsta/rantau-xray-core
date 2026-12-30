@@ -23,9 +23,11 @@ type mainlandSitesKey struct{}
 // 2026-11-23; over HTTP/3 0.7 to 2.4 s instead of 0.02 to 0.4 s). A QUIC flow's replies from the home
 // address are given back as from the address the app sent to, so its connection stays the same to it.
 //
-// Everything else is dialed as before: other UDP, IPv6, local and reserved addresses, addresses for which
-// home is true, connections without a sniffed name, and names whose answer has no home address or fails.
-// Other users of this Xray copy keep normal behavior unless they opt in.
+// A TCP connection to an address for which home is true keeps it, unless it does not answer (silent_home.go).
+//
+// Everything else is dialed as before: other UDP, IPv6, local and reserved addresses, connections without a
+// sniffed name, and names whose answer has no home address or fails. Other users of this Xray copy keep
+// normal behavior unless they opt in.
 func WithMainlandSites(ctx context.Context, home func(net.IP) bool) context.Context {
 	return context.WithValue(ctx, mainlandSitesKey{}, home)
 }
@@ -52,6 +54,18 @@ var nameProtocols = map[net.Network]map[string]bool{
 	net.Network_UDP: {"quic": true},
 }
 
+// sniffedName is the site's name as read from the connection's or flow's own first bytes.
+func sniffedName(ctx context.Context, ob *session.Outbound, network net.Network) (string, bool) {
+	name := ob.RouteTarget.Address
+	if name == nil || !name.Family().IsDomain() {
+		return "", false
+	}
+	if content := session.ContentFromContext(ctx); content == nil || !nameProtocols[network][content.Protocol] {
+		return "", false
+	}
+	return name.Domain(), true
+}
+
 // homeTarget is the destination to dial: the target, or the same port at the name's home address (see
 // WithMainlandSites).
 func homeTarget(ctx context.Context, home func(net.IP) bool, resolver dns.Client, ob *session.Outbound, target net.Destination) net.Destination {
@@ -61,20 +75,17 @@ func homeTarget(ctx context.Context, home func(net.IP) bool, resolver dns.Client
 	if ip := target.Address.IP().To4(); ip == nil || !public(ip) || home(ip) {
 		return target
 	}
-	name := ob.RouteTarget.Address
-	if name == nil || !name.Family().IsDomain() {
+	name, ok := sniffedName(ctx, ob, target.Network)
+	if !ok {
 		return target
 	}
-	if content := session.ContentFromContext(ctx); content == nil || !nameProtocols[target.Network][content.Protocol] {
-		return target
-	}
-	ips, _, err := resolver.LookupIP(name.Domain(), dns.IPOption{IPv4Enable: true})
+	ips, _, err := resolver.LookupIP(name, dns.IPOption{IPv4Enable: true})
 	if err != nil {
 		return target
 	}
 	for _, ip := range ips {
 		if ip4 := ip.To4(); ip4 != nil && public(ip4) && home(ip4) {
-			errors.LogInfo(ctx, "connecting ", name.Domain(), " at home ", ip4, " instead of ", target.Address)
+			errors.LogInfo(ctx, "connecting ", name, " at home ", ip4, " instead of ", target.Address)
 			return net.Destination{Network: target.Network, Address: net.IPAddress(ip4), Port: target.Port}
 		}
 	}
